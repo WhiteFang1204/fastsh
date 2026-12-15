@@ -4046,7 +4046,11 @@ fn claude_code_hook_command(target_exe: &Path) -> String {
 /// Final component of a hook's executable spelling, splitting on both separators so a
 /// native Windows path is read the same way on every host.
 fn hook_exe_basename(exe: &str) -> &str {
-    exe.rsplit(['/', '\\']).next().unwrap_or(exe)
+    if cfg!(windows) {
+        exe.rsplit(['/', '\\']).next().unwrap_or(exe)
+    } else {
+        exe.rsplit('/').next().unwrap_or(exe)
+    }
 }
 
 /// `fastsh` (bare, PATH lookup) or a `*fastsh*.exe` file name ([`is_fastsh_exe_name`]).
@@ -9195,6 +9199,9 @@ mod unix_tests {
         assert!(is_fastsh_exe_name(Path::new("/opt/bin/fastsh")));
         assert!(is_fastsh_exe_name(Path::new("/opt/bin/fastsh-dev")));
         assert!(!is_fastsh_exe_name(Path::new("/opt/bin/other")));
+        // A backslash is an ordinary file-name byte on unix, not a separator.
+        assert!(is_fastsh_hook_binary(r"/opt/bin/fastsh\dev"));
+        assert!(!is_fastsh_hook_binary(r"/opt/fastsh\bin/other"));
     }
 
     #[cfg(target_os = "macos")]

@@ -2609,7 +2609,12 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 }
             }
             Err(e) if is_cross_device(&e) && !src_is_sym => {
-                if src.is_dir() {
+                // The copy below skips symlinks; on unix refuse rather than delete links it never copied.
+                if !cfg!(windows) && src.is_dir() && tree_has_symlink(&src) {
+                    Err(io::Error::other(
+                        "cross-device move of a directory that contains symlinks is not supported",
+                    ))
+                } else if src.is_dir() {
                     copy_dir_recursive(&src, &target, ctx.root.as_deref())
                         .and_then(|()| fs::remove_dir_all(&src))
                 } else {
@@ -2635,6 +2640,22 @@ impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
     }
+}
+
+/// True when `dir` holds a symlink at any depth (read errors count as true, so callers stay safe).
+fn tree_has_symlink(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.into_iter().any(|entry| {
+        let Ok(entry) = entry else { return true };
+        match fs::symlink_metadata(entry.path()) {
+            Ok(m) if m.file_type().is_symlink() => true,
+            Ok(m) if m.is_dir() => tree_has_symlink(&entry.path()),
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    })
 }
 
 /// True when a rename failed only because source and target are on different volumes.
@@ -2798,5 +2819,18 @@ mod unix_tests {
     fn cross_device_classifier_matches_exdev_only() {
         assert!(super::is_cross_device(&std::io::Error::from_raw_os_error(libc::EXDEV)));
         assert!(!super::is_cross_device(&std::io::Error::from_raw_os_error(libc::EEXIST)));
+    }
+
+    #[test]
+    fn tree_has_symlink_finds_nested_links_only() {
+        let dir = std::env::temp_dir().join(format!("fastsh-symtree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f.txt"), "x").unwrap();
+        assert!(!super::tree_has_symlink(&dir));
+        std::os::unix::fs::symlink("f.txt", dir.join("a/b/link")).unwrap();
+        assert!(super::tree_has_symlink(&dir));
+        assert!(super::tree_has_symlink(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1093,9 +1093,18 @@ fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(name))
 }
 
+/// Environment names fold case on Windows and are exact elsewhere.
+pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
     env.iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .find(|(k, _)| env_key_eq(&k.to_string_lossy(), key))
         .map(|(_, v)| v)
 }
 
@@ -3755,6 +3764,10 @@ impl ShellCommand for WindowsUnsetCommand {
         };
         let mut changes = Vec::new();
         for name in parsed.into_positionals() {
+            if !cfg!(windows) {
+                changes.push(EnvChange::UnsetVar(OsString::from(&name)));
+                continue;
+            }
             let upper = name.to_ascii_uppercase();
             changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
             if upper != name {
@@ -5357,11 +5370,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         for (k, v) in extra {
             let stale_key = env_vars
                 .keys()
-                .find(|existing| {
-                    existing
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&k.to_string_lossy())
-                })
+                .find(|existing| env_key_eq(&existing.to_string_lossy(), &k.to_string_lossy()))
                 .cloned();
             if let Some(sk) = stale_key {
                 env_vars.remove(&sk);
@@ -5762,7 +5771,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
 fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     let stale_key = env_vars
         .keys()
-        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
+        .find(|existing| env_key_eq(&existing.to_string_lossy(), name))
         .cloned();
     if let Some(sk) = stale_key {
         env_vars.remove(&sk);

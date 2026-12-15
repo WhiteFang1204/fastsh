@@ -1702,7 +1702,14 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
     let mut code = 0;
     let mut err = String::new();
     for a in files {
-        let clean = match ctx.resolve_path(cwd, &a, PathAccess::Write) {
+        // Unix: `/dev/null` is a real file, so a metadata write on it goes through normal
+        // containment (Unlink skips the null-device shortcut) instead of the I/O exception.
+        let access = if !cfg!(windows) && crate::shell::fence::is_null_device(&a) {
+            PathAccess::Unlink
+        } else {
+            PathAccess::Write
+        };
+        let clean = match ctx.resolve_path(cwd, &a, access) {
             Ok(c) => c,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -2445,7 +2452,7 @@ pub(crate) fn run_env_sync(
     for u in unsets {
         let stale: Vec<_> = env_map
             .keys()
-            .filter(|k| k.to_string_lossy().eq_ignore_ascii_case(&u))
+            .filter(|k| crate::shell::env_key_eq(&k.to_string_lossy(), &u))
             .cloned()
             .collect();
         for k in stale {
@@ -2455,7 +2462,7 @@ pub(crate) fn run_env_sync(
     for (k, v) in assigns {
         let stale: Vec<_> = env_map
             .keys()
-            .filter(|ek| ek.to_string_lossy().eq_ignore_ascii_case(&k))
+            .filter(|ek| crate::shell::env_key_eq(&ek.to_string_lossy(), &k))
             .cloned()
             .collect();
         for sk in stale {
@@ -2795,6 +2802,32 @@ fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str)
         .unwrap_or_default()
 }
 
+/// `gethostname(3)`, empty on failure.
+#[cfg(unix)]
+fn unix_host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its full length; the result is NUL-terminated on success.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Account name of the effective user (`getpwuid_r`), empty when it has no entry.
+#[cfg(unix)]
+fn unix_user_name() -> String {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: all pointers are valid for the call; `pw_name` points into `buf` on success.
+    let rc = unsafe { libc::getpwuid_r(libc::geteuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pw.pw_name.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }.to_string_lossy().into_owned()
+}
+
 pub(crate) fn run_hostname_sync(
     args: &[String],
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
@@ -2822,6 +2855,8 @@ pub(crate) fn run_hostname_sync(
         }
     }
     let name = env_or_proc(env, "COMPUTERNAME");
+    #[cfg(unix)]
+    let name = if name.is_empty() { unix_host_name() } else { name };
     let out = if name.is_empty() {
         "unknown".to_string()
     } else {
@@ -2852,6 +2887,8 @@ pub(crate) fn run_whoami_sync(
         }
     }
     let user = env_or_proc(env, "USERNAME");
+    #[cfg(unix)]
+    let user = if user.is_empty() { unix_user_name() } else { user };
     let domain = env_or_proc(env, "USERDOMAIN");
     let out = if user.is_empty() {
         "unknown\n".to_string()
@@ -6971,6 +7008,25 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod unix_tests {
+    fn system(cmd: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new(cmd).args(args).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Oracles: `/bin/hostname` and `/usr/bin/id -un`, with no Windows variables in the env.
+    #[test]
+    fn hostname_and_whoami_fall_back_to_the_system_names() {
+        let env = std::collections::HashMap::new();
+        if std::env::var_os("COMPUTERNAME").is_none() {
+            let (code, out, _) = super::run_hostname_sync(&[], &env);
+            assert_eq!((code, out.trim()), (0, system("/bin/hostname", &[]).as_str()));
+        }
+        if std::env::var_os("USERNAME").is_none() && std::env::var_os("USERDOMAIN").is_none() {
+            let (code, out, _) = super::run_whoami_sync(&[], &env);
+            assert_eq!((code, out.trim()), (0, system("/usr/bin/id", &["-un"]).as_str()));
+        }
+    }
+
     /// Oracle: the system `date +%z` for the same process time zone.
     #[test]
     fn local_utc_offset_matches_system_date() {

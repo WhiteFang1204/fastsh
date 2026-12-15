@@ -121,7 +121,7 @@ Windows-only for now:
 - The file cache and its directory watcher (every read goes to disk).
 - The Start Menu shortcut, MSIX path resolution, and the WinINET proxy lookup (`HTTPS_PROXY`/`HTTP_PROXY` still apply).
 
-Known limit: `fastsh` stops a command's helpers through its process group. A helper that calls `setsid()` leaves the group and can outlive the command; `fastsh` still closes its pipes after 150 ms, so the call returns.
+Known limit: `fastsh` stops a command's helpers through its process group. A helper that calls `setsid()` leaves the group and can outlive the command. For `run`, `fastsh` still closes its pipes after 150 ms, so the call returns. A `session` keeps reading until that helper closes its pipes or you kill the session.
 
 ---
 

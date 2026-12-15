@@ -14,7 +14,8 @@ echo '{}' > "$FIXTURE_HOME/.claude.json"
 echo '{}' > "$SUPPORT/Claude/claude_desktop_config.json"
 
 # A clean env, so the host's agent variables (CLAUDE_CONFIG_DIR, APPDATA, ...) do not leak in.
-in_home() { env -i HOME="$FIXTURE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$@"; }
+mkdir -p "$FIXTURE_HOME/tmp"
+in_home() { env -i HOME="$FIXTURE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$FIXTURE_HOME/tmp" FASTSH_NO_METRICS=1 "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== 1. doctor"

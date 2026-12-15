@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{dispatch_subcommand, env_key_eq, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
@@ -5762,6 +5762,7 @@ mod unix_tests {
         for cmd in ["rm /dev/null", "touch /dev/null"] {
             let r = run_command_with_root(cmd, Some(&cwd), None, Some(&root)).await.unwrap();
             assert_ne!(r.exit_code, 0, "{cmd} must be rejected: {}", r.stdout);
+            assert!(r.stderr.contains("[blocked by --root"), "{cmd} must be fenced, not just refused by the OS: {}", r.stderr);
         }
         assert!(std::path::Path::new("/dev/null").exists());
         let made = run_command_with_root("touch NUL.txt && rm NUL.txt", Some(&cwd), None, Some(&root))
@@ -5792,6 +5793,20 @@ mod unix_tests {
         let r = run_command("echo $(path=1; echo $path)", Some(&cwd), None).await.unwrap();
         assert_eq!(r.exit_code, 0, "{}", r.stderr);
         assert_eq!(r.stdout.trim(), "1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn env_names_are_exact_in_env_printenv_and_unset() {
+        let dir = temp_dir("exactenv");
+        let cwd = dir.to_string_lossy().into_owned();
+        // `path=` must not remove the inherited PATH that resolves `sh`.
+        let r = run_command("env path=/nowhere sh -c 'echo ok'", Some(&cwd), None).await.unwrap();
+        assert_eq!((r.exit_code, r.stdout.trim()), (0, "ok"), "{}", r.stderr);
+        let r = run_command("printenv path", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 1, "lowercase `path` must not find PATH: {}", r.stdout);
+        let r = run_command("export FOO_X=1; unset foo_x; printenv FOO_X", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.stdout.trim(), "1", "unset foo_x must not remove FOO_X: {}", r.stderr);
         let _ = fs::remove_dir_all(&dir);
     }
 }

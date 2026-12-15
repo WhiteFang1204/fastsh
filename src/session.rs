@@ -1781,11 +1781,7 @@ impl Drop for SessionManager {
 
 /// Windows env keys are case-insensitive; unix keys are exact (`path` is not `PATH`).
 fn env_key_matches(k: &OsString, key: &str) -> bool {
-    if cfg!(windows) {
-        k.to_string_lossy().eq_ignore_ascii_case(key)
-    } else {
-        k.as_os_str() == key
-    }
+    crate::shell::env_key_eq(&k.to_string_lossy(), key)
 }
 
 fn get_env_case_insensitive(env: &HashMap<OsString, OsString>, key: &str) -> Option<String> {

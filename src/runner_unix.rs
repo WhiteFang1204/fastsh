@@ -605,8 +605,8 @@ mod tests {
     use std::sync::atomic::AtomicI32;
 
     /// A process that leaves our group (`setsid`), prints `ready <pid>` and then sleeps.
-    /// It inherits the parent's stdin and stdout, so it holds both pipes open.
-    const ESCAPEE: &str = r#"perl -MPOSIX -e 'POSIX::setsid(); $|=1; print "ready $$\n"; sleep 30' & sleep 30"#;
+    /// `<&0` keeps the real stdin (a background job would get /dev/null), so it holds both pipes open.
+    const ESCAPEE: &str = r#"perl -MPOSIX -e 'POSIX::setsid(); $|=1; print "ready $$\n"; sleep 30' <&0 & sleep 30"#;
 
     fn env() -> HashMap<OsString, OsString> {
         cached_process_env()
