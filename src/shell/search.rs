@@ -1893,7 +1893,7 @@ pub(super) fn run_search_sync(
     Ok((code, out, err_out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_cached_tree(
     is_rg: bool,
@@ -3100,6 +3100,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn grep_and_rg_treat_dev_null_as_empty_file() {
         let dir = temp_dir("dev_null");

@@ -627,9 +627,15 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
             }
         }
     }
+    #[cfg(windows)]
     let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", ""])
-        .stdin(Stdio::null())
+    #[cfg(windows)]
+    cmd.args(["/C", "start", ""]);
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = Command::new("xdg-open");
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]

@@ -2,21 +2,29 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
+#[cfg(windows)]
+use crate::runner::{create_manual_reset_event, signal_event};
+use crate::runner::OwnedHandle;
+use crate::shell::fence::has_reparse_attr;
 use parking_lot::{Condvar, Mutex, RwLock};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -24,7 +32,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
@@ -539,8 +549,9 @@ pub struct DirWatcher {
     pub(crate) reset_epoch: Arc<AtomicU64>,
     pub(crate) mutation_seq: Arc<AtomicU64>,
     /// Bumped by the watcher thread AFTER its invalidation batch has removed stale keys.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), not(windows)), allow(dead_code))]
     pub(crate) settled_seq: Arc<AtomicU64>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     stop_event: Option<Arc<OwnedHandle>>,
     thread_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -564,6 +575,7 @@ impl DirWatcher {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
         if let Some(evt) = &self.stop_event {
             signal_event(evt);
         }
@@ -598,10 +610,12 @@ static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
 
 pub fn global() -> &'static WorkspaceCache {
     WORKSPACE_CACHE.get_or_init(|| {
-        let disabled = std::env::var("FASTSH_NO_CACHE")
-            .ok()
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-            .unwrap_or(false);
+        // The cache needs a directory watcher; macOS has none yet, so it stays off there.
+        let disabled = cfg!(not(windows))
+            || std::env::var("FASTSH_NO_CACHE")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false);
         WorkspaceCache::with_capacity(!disabled, MAX_CACHE_CONTENT_BYTES)
     })
 }
@@ -735,10 +749,9 @@ fn canonical_key(p: &Path) -> PathBuf {
 }
 
 fn is_symlink_or_reparse(p: &Path) -> bool {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     match fs::symlink_metadata(p) {
         Ok(m) => {
-            m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            m.file_type().is_symlink() || has_reparse_attr(&m)
         }
         Err(_) => false,
     }
@@ -815,6 +828,7 @@ impl WorkspaceCache {
         remove_content_under_shards(&self.contents, prefix);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[cfg(test)]
     fn get_unchecked_for_test(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         self.content_shard(key).lru.read().get_unchecked(key)
@@ -1354,7 +1368,7 @@ impl WorkspaceCache {
                 // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata outside lock.
                 let meta = fs::symlink_metadata(&canon).ok()?;
                 if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & 0x0400) != 0
+                    || has_reparse_attr(&meta)
                     || !meta.is_file()
                 {
                     return None;
@@ -1382,7 +1396,7 @@ impl WorkspaceCache {
         }
         let raw_meta = fs::symlink_metadata(path)?;
         let raw_is_link = raw_meta.file_type().is_symlink()
-            || (raw_meta.file_attributes() & 0x0400) != 0;
+            || has_reparse_attr(&raw_meta);
         if !raw_is_link && raw_meta.is_file() {
             let (raw_size, raw_mtime_ns) = metadata_sig(&raw_meta);
             if raw_size <= MAX_SINGLE_CACHED_FILE_BYTES as u64 {
@@ -1405,7 +1419,7 @@ impl WorkspaceCache {
         } else {
             let canon_meta = fs::symlink_metadata(&canon)?;
             if canon_meta.file_type().is_symlink()
-                || (canon_meta.file_attributes() & 0x0400) != 0
+                || has_reparse_attr(&canon_meta)
             {
                 return fs::read(&canon).map(Arc::new);
             }
@@ -1723,7 +1737,7 @@ impl WorkspaceCache {
         watchers_snap: &[(String, String, Arc<DirWatcher>, u64, u64)],
     ) -> Option<(usize, String, Arc<DirWatcher>, u64, u64)> {
         let raw_meta = fs::symlink_metadata(p).ok()?;
-        if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
+        if raw_meta.file_type().is_symlink() || has_reparse_attr(&raw_meta) {
             return None;
         }
         let canon = canonical_key(p);
@@ -1733,7 +1747,7 @@ impl WorkspaceCache {
             fs::symlink_metadata(&canon).ok()?
         };
         if meta.file_type().is_symlink()
-            || (meta.file_attributes() & 0x0400) != 0
+            || has_reparse_attr(&meta)
             || !meta.is_file()
             || metadata_sig(&meta) != (size, mtime_ns)
         {
@@ -2064,6 +2078,7 @@ fn remove_content_under_shards(shards: &[ContentShard; CACHE_SHARD_COUNT], prefi
     }
 }
 
+#[cfg(windows)]
 fn apply_invalidation_batch_shards(
     shards: &[ContentShard; CACHE_SHARD_COUNT],
     files: &[String],
@@ -2085,6 +2100,7 @@ fn apply_invalidation_batch_shards(
     }
 }
 
+#[cfg(windows)]
 struct WatcherExitGuard {
     active: Arc<AtomicBool>,
     reset_ep: Arc<AtomicU64>,
@@ -2095,6 +2111,7 @@ struct WatcherExitGuard {
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
 }
 
+#[cfg(windows)]
 impl Drop for WatcherExitGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
@@ -2106,6 +2123,7 @@ impl Drop for WatcherExitGuard {
     }
 }
 
+#[cfg(windows)]
 struct OverlappedIoGuard<'a> {
     dir: HANDLE,
     ov: Box<OVERLAPPED>,
@@ -2113,6 +2131,7 @@ struct OverlappedIoGuard<'a> {
     pending: bool,
 }
 
+#[cfg(windows)]
 impl<'a> OverlappedIoGuard<'a> {
     fn new(dir: HANDLE, event: HANDLE, buf: &'a mut [u32]) -> Self {
         let mut ov: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
@@ -2133,6 +2152,7 @@ impl<'a> OverlappedIoGuard<'a> {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OverlappedIoGuard<'_> {
     fn drop(&mut self) {
         if self.pending {
@@ -2146,6 +2166,26 @@ impl Drop for OverlappedIoGuard<'_> {
     }
 }
 
+/// No directory watcher on unix yet: the watcher stays inactive, so nothing is ever cached as fresh.
+#[cfg(not(windows))]
+fn spawn_dir_watcher(
+    _root: PathBuf,
+    _contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
+) -> Arc<DirWatcher> {
+    Arc::new(DirWatcher {
+        id: NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed),
+        active: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+        tree_epoch: Arc::new(AtomicU64::new(1)),
+        reset_epoch: Arc::new(AtomicU64::new(1)),
+        mutation_seq: Arc::new(AtomicU64::new(1)),
+        settled_seq: Arc::new(AtomicU64::new(1)),
+        stop_event: None,
+        thread_handle: Mutex::new(None),
+    })
+}
+
+#[cfg(windows)]
 fn spawn_dir_watcher(
     root: PathBuf,
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
@@ -2417,6 +2457,7 @@ fn spawn_dir_watcher(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn cache_invalidates_synchronously_and_via_watcher() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_test_{}", std::process::id()));
@@ -2462,6 +2503,7 @@ mod tests {
         assert!(lru.get_if_matching("b", 1, 0).is_some());
     }
 
+    #[cfg(windows)]
     #[test]
     fn stale_walk_epoch_rejects_outdated_tree_snapshot() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_epoch_{}", std::process::id()));
@@ -2529,6 +2571,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn get_unchecked_never_serves_unwatched_and_cat_edit_rg_never_serves_stale() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_catedit_{}", std::process::id()));
@@ -2557,6 +2600,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn content_epoch_rejects_stale_batch_and_clock_lru_evicts_cold_before_hot() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_epbatch_{}", std::process::id()));
@@ -2608,6 +2652,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn canonical_key_resolves_post_unlink_and_junctions_skip_unchecked_cache() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_junc_{}", std::process::id()));
@@ -2715,6 +2760,7 @@ mod tests {
         assert!(lru.total_bytes <= 16 * 1024);
     }
 
+    #[cfg(windows)]
     #[test]
     fn oversized_and_binary_growth_evict_stale_cached_entry() {
         // 1. Unit-level ContentLru::insert eviction when an existing key grows oversized
@@ -2807,6 +2853,7 @@ mod tests {
         assert_eq!(content_shard_index(&k1), content_shard_index(&k2));
     }
 
+    #[cfg(windows)]
     #[test]
     fn sharded_cache_handles_16_thread_concurrent_access() {
         let base = std::env::temp_dir().join(format!(
@@ -2903,6 +2950,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn binary_negative_cache_skips_reopen_respects_epoch_and_utf16_bom_is_text() {
         assert!(!is_binary_sample(b"\xFF\xFEh\x00e\x00l\x00l\x00o\x00"));
@@ -2976,6 +3024,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn singleflight_get_or_lead_tree_coalesces_waiters_and_respects_abort() {
         let base = std::env::temp_dir().join(format!(
@@ -3037,6 +3086,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn oversized_file_reads_full_content_without_caching() {
         let base = std::env::temp_dir().join(format!(
@@ -3074,6 +3124,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn raw_probe_watched_hit_and_fallback_semantics() {
         let raw = std::env::temp_dir().join(format!("fastsh_wcache_rawprobe_{}", std::process::id()));
@@ -3155,6 +3206,7 @@ mod tests {
         let _ = fs::remove_dir_all(&raw);
     }
 
+    #[cfg(windows)]
     #[test]
     fn watched_walk_fast_batch_inserts_and_rejects_stale_epoch() {
         let raw = std::env::temp_dir().join(format!(
@@ -3214,6 +3266,7 @@ mod tests {
         let _ = fs::remove_dir_all(&raw);
     }
 
+    #[cfg(windows)]
     #[test]
     fn read_file_verified_fast_paths_watched_and_unwatched_and_detects_mutations() {
         let raw = std::env::temp_dir().join(format!(
@@ -3275,6 +3328,7 @@ mod tests {
         let _ = fs::remove_dir_all(&raw);
     }
 
+    #[cfg(windows)]
     #[test]
     fn single_file_edit_preserves_zero_syscall_hits_for_sibling_files() {
         let raw_base = std::env::temp_dir().join(format!(

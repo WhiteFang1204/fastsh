@@ -33,7 +33,7 @@ use crate::builtins_text::{
 };
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
-use crate::runner_win;
+use crate::runner;
 use crate::web;
 use crate::workspace_cache;
 
@@ -1093,9 +1093,18 @@ fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(name))
 }
 
+/// Environment names fold case on Windows and are exact elsewhere.
+pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
     env.iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .find(|(k, _)| env_key_eq(&k.to_string_lossy(), key))
         .map(|(_, v)| v)
 }
 
@@ -1242,7 +1251,7 @@ fn resolve_safe_external_fallback(
     if !is_unsupported_flag_fallback_allowed(name, ctx) {
         return None;
     }
-    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env).ok()?;
+    let exe = runner::resolve_executable(OsStr::new(name), cwd, env).ok()?;
     if is_windows_inbox_trap(&exe) {
         return None;
     }
@@ -2420,7 +2429,7 @@ async fn open_input_redirect_async(
     root: Option<PathBuf>,
 ) -> Result<ShellPipeReader, String> {
     tokio::task::spawn_blocking(move || {
-        // `resolve_arg_path` maps every null-device spelling to `NUL`, which
+        // `resolve_arg_path` maps every null-device spelling to `NULL_DEVICE`, which
         // is not a path under any root: read it without the root check.
         let resolved = resolve_arg_path(&cwd, &raw_path);
         if let (Some(r), false) = (root.as_ref(), is_null_device(&raw_path)) {
@@ -3755,6 +3764,10 @@ impl ShellCommand for WindowsUnsetCommand {
         };
         let mut changes = Vec::new();
         for name in parsed.into_positionals() {
+            if !cfg!(windows) {
+                changes.push(EnvChange::UnsetVar(OsString::from(&name)));
+                continue;
+            }
             let upper = name.to_ascii_uppercase();
             changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
             if upper != name {
@@ -4383,14 +4396,14 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let exe = match runner::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                let res = runner_win::run_external(
+                let res = runner::run_external(
                     &exe,
                     &args,
                     &cwd,
@@ -4555,11 +4568,13 @@ pub(super) fn reset_direct_builtin_hits() {
     DIRECT_BUILTIN_HITS.with(|hits| hits.set(0));
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[cfg(test)]
 pub(super) fn direct_external_hits() -> usize {
     DIRECT_EXTERNAL_HITS.with(|hits| hits.get())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[cfg(test)]
 pub(super) fn reset_direct_external_hits() {
     DIRECT_EXTERNAL_HITS.with(|hits| hits.set(0));
@@ -4701,7 +4716,7 @@ async fn try_direct_external(
 
     let watch = cancel.is_some() || timeout_ms.is_some();
     let abort_event = if watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
+        runner::create_manual_reset_event().ok().map(Arc::new)
     } else {
         None
     };
@@ -4712,17 +4727,17 @@ async fn try_direct_external(
     let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
     let stats_for_ext = stats.clone();
     let abort_ev_for_ext = abort_event.clone();
-    let proc_env = runner_win::cached_process_env_ref();
+    let proc_env = runner::cached_process_env_ref();
 
     let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
+        let exe = match runner::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
             Ok(p) => p,
             Err(msg) => {
                 let code = if msg.contains("command not found") { 127 } else { 1 };
                 return (code, String::new(), format!("{msg}\n"));
             }
         };
-        let res = runner_win::run_external::<std::io::Empty>(
+        let res = runner::run_external::<std::io::Empty>(
             &exe,
             &os_args,
             &cwd_owned,
@@ -4802,7 +4817,7 @@ async fn try_direct_external(
                 }
                 stats.abort_flag.store(true, Ordering::Release);
                 if let Some(ref ev) = abort_event {
-                    runner_win::signal_event(ev);
+                    runner::signal_event(ev);
                 }
                 match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
                     Ok(Ok((_, out, err))) => (124, out, err),
@@ -4855,7 +4870,7 @@ async fn run_direct_external_fallback(
     let watch = cancel.is_some() || timeout_ms.is_some();
     let abort_event = match ctx.abort_event.clone() {
         Some(ev) => Some(ev),
-        None if watch => runner_win::create_manual_reset_event().ok().map(Arc::new),
+        None if watch => runner::create_manual_reset_event().ok().map(Arc::new),
         None => None,
     };
     let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
@@ -4863,7 +4878,7 @@ async fn run_direct_external_fallback(
     let stats_ext = Arc::clone(stats);
     let event_ext = abort_event.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
-        runner_win::run_external::<std::io::Empty>(
+        runner::run_external::<std::io::Empty>(
             &exe,
             &os_args,
             &cwd_owned,
@@ -4880,7 +4895,7 @@ async fn run_direct_external_fallback(
             .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
     } else {
         enum ExtRace {
-            Done(Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>),
+            Done(Result<Result<runner::ExternalResult, String>, tokio::task::JoinError>),
             Cancelled,
             TimedOut,
         }
@@ -4914,7 +4929,7 @@ async fn run_direct_external_fallback(
                 }
                 stats.abort_flag.store(true, Ordering::Release);
                 if let Some(ref ev) = abort_event {
-                    runner_win::signal_event(ev);
+                    runner::signal_event(ev);
                 }
                 match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
                     Ok(Ok(Ok(mut r))) => {
@@ -4924,7 +4939,7 @@ async fn run_direct_external_fallback(
                     }
                     Ok(Ok(Err(e))) => Err(e),
                     Ok(Err(join_err)) => return Err(join_err.into()),
-                    Err(_elapsed) => Ok(runner_win::ExternalResult {
+                    Err(_elapsed) => Ok(runner::ExternalResult {
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         exit_code: 124,
@@ -5027,7 +5042,7 @@ async fn try_direct_builtin(
     // Only the Fast tier can be interrupted mid-flight; Instant builtins are
     // O(1) and stay inline. Zero-cancel CLI runs create no event at all.
     let abort_event = if spec.direct_tier == DirectTier::Fast && watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
+        runner::create_manual_reset_event().ok().map(Arc::new)
     } else {
         None
     };
@@ -5040,7 +5055,7 @@ async fn try_direct_builtin(
     let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
     ctx.set_fallback_pref(live_fallback_pref);
     let mut direct_env = if spec.needs_process_env {
-        runner_win::cached_process_env()
+        runner::cached_process_env()
     } else {
         HashMap::new()
     };
@@ -5054,7 +5069,7 @@ async fn try_direct_builtin(
     let mut pre_fallback = None;
     if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
         if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
-            let proc_env = runner_win::cached_process_env();
+            let proc_env = runner::cached_process_env();
             if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
                 pre_fallback = Some(
                     run_direct_external_fallback(
@@ -5133,7 +5148,7 @@ async fn try_direct_builtin(
                         }
                         stats.abort_flag.store(true, Ordering::Release);
                         if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
+                            runner::signal_event(ev);
                         }
                         match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
                             Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
@@ -5152,7 +5167,7 @@ async fn try_direct_builtin(
         && !stats.abort_flag.load(Ordering::Acquire)
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
-        let proc_env = runner_win::cached_process_env();
+        let proc_env = runner::cached_process_env();
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
             (exit_code, stdout, stderr) = run_direct_external_fallback(
@@ -5344,9 +5359,9 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         stats.used_external.store(true, Ordering::Relaxed);
     }
 
-    let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
+    let abort_event = runner::create_manual_reset_event().ok().map(Arc::new);
 
-    let mut env_vars = runner_win::cached_process_env();
+    let mut env_vars = runner::cached_process_env();
     if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
         sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
     }
@@ -5355,11 +5370,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         for (k, v) in extra {
             let stale_key = env_vars
                 .keys()
-                .find(|existing| {
-                    existing
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&k.to_string_lossy())
-                })
+                .find(|existing| env_key_eq(&existing.to_string_lossy(), &k.to_string_lossy()))
                 .cloned();
             if let Some(sk) = stale_key {
                 env_vars.remove(&sk);
@@ -5426,7 +5437,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                     kill_signal.clone(),
                 );
 
-                let stdin = match File::open("NUL") {
+                let stdin = match File::open(super::fence::NULL_DEVICE) {
                     Ok(f) => ShellPipeReader::from_std(f),
                     Err(_) => {
                         let (r, w) = pipe();
@@ -5438,9 +5449,9 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stderr_r, stderr_w) = pipe();
 
                 let stdout_handle =
-                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                    pipe_to_capped_vec_handle(stdout_r, runner::MAX_PIPE_CAPTURE_BYTES);
                 let stderr_handle =
-                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                    pipe_to_capped_vec_handle(stderr_r, runner::MAX_PIPE_CAPTURE_BYTES);
 
                 let user_timed_out = Arc::new(AtomicBool::new(false));
                 let user_cancelled = Arc::new(AtomicBool::new(false));
@@ -5465,7 +5476,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         reaped.store(true, Ordering::SeqCst);
                         stats_bg.abort_flag.store(true, Ordering::Relaxed);
                         if let Some(ref ev) = ev_bg {
-                            runner_win::signal_event(ev);
+                            runner::signal_event(ev);
                         }
                         kill_bg.send(SignalKind::SIGKILL);
                     })
@@ -5483,7 +5494,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         uc.store(true, Ordering::SeqCst);
                         stats_c.abort_flag.store(true, Ordering::Relaxed);
                         if let Some(ref ev) = ev_c {
-                            runner_win::signal_event(ev);
+                            runner::signal_event(ev);
                         }
                         kill_c.send(SignalKind::SIGKILL);
                     })
@@ -5500,7 +5511,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         stats_timer.timed_out.store(true, Ordering::Relaxed);
                         stats_timer.abort_flag.store(true, Ordering::Relaxed);
                         if let Some(ref ev) = ev_timer {
-                            runner_win::signal_event(ev);
+                            runner::signal_event(ev);
                         }
                         kill_timer.send(SignalKind::SIGKILL);
                     });
@@ -5516,7 +5527,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                             stats_for_thread.timed_out.store(true, Ordering::Relaxed);
                             stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
                             if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
+                                runner::signal_event(ev);
                             }
                             kill_signal.send(SignalKind::SIGKILL);
                             124
@@ -5532,7 +5543,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                             user_cancelled.store(true, Ordering::SeqCst);
                             stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
                             if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
+                                runner::signal_event(ev);
                             }
                             kill_signal.send(SignalKind::SIGKILL);
                             match tokio::time::timeout(Duration::from_millis(120), exec_fut).await {
@@ -5666,7 +5677,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 }
                 stats_outer.abort_flag.store(true, Ordering::Release);
                 if let Some(ref ev) = abort_event_outer {
-                    runner_win::signal_event(ev);
+                    runner::signal_event(ev);
                 }
                 stats_outer.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
                 drop(exec_handle);
@@ -5760,7 +5771,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
 fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     let stale_key = env_vars
         .keys()
-        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
+        .find(|existing| env_key_eq(&existing.to_string_lossy(), name))
         .cloned();
     if let Some(sk) = stale_key {
         env_vars.remove(&sk);
@@ -5770,7 +5781,7 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
-/// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
+/// Bounded capture writer mirroring `runner::PipeSink::capped`: retains the
 /// first `cap` bytes and silently discards the rest, always reporting full
 /// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
 /// deadlock, no spurious `BrokenPipe`).
@@ -5791,7 +5802,7 @@ impl CappedWriter {
 
     fn into_vec(mut self) -> Vec<u8> {
         if self.truncated {
-            runner_win::trim_truncated_utf8_tail(&mut self.buf);
+            runner::trim_truncated_utf8_tail(&mut self.buf);
         }
         self.buf
     }
@@ -5837,7 +5848,7 @@ where
 {
     let stdin = match stdin_opt {
         Some(r) => r,
-        None => match File::open("NUL") {
+        None => match File::open(super::fence::NULL_DEVICE) {
             Ok(f) => ShellPipeReader::from_std(f),
             Err(_) => {
                 let (r, w) = pipe();
@@ -5851,12 +5862,12 @@ where
 
     std::thread::scope(|s| {
         let t_out = s.spawn(move || {
-            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let mut writer = CappedWriter::new(runner::MAX_PIPE_CAPTURE_BYTES);
             let _ = out_r.pipe_to(&mut writer);
             writer.into_vec()
         });
         let t_err = s.spawn(move || {
-            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let mut writer = CappedWriter::new(runner::MAX_PIPE_CAPTURE_BYTES);
             let _ = err_r.pipe_to(&mut writer);
             writer.into_vec()
         });
@@ -5914,7 +5925,7 @@ pub(crate) fn dispatch_subcommand(
         }
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match runner::resolve_executable(OsStr::new(cmd_name), cwd, env) {
         Ok(p) => p,
         Err(msg) => {
             return (
@@ -5927,7 +5938,7 @@ pub(crate) fn dispatch_subcommand(
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
-    let res = runner_win::run_external(
+    let res = runner::run_external(
         &exe,
         &os_args,
         cwd,
@@ -6038,6 +6049,7 @@ mod tests {
         assert_eq!(code(&["a", "=", "b"], false), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn glob_root_check_keeps_leading_separator_and_drive() {
         let dir = std::env::temp_dir().join(format!("fastsh_glob_root_{}", std::process::id()));

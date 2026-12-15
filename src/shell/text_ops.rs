@@ -1818,6 +1818,7 @@ mod tests {
         assert!(lines[3].eq_ignore_ascii_case("b") && lines[4].eq_ignore_ascii_case("b"));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn diff_treats_dev_null_as_empty_operand() {
         let dir = temp_dir("diff_null");

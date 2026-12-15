@@ -339,6 +339,7 @@ mod tests {
         count
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_directory_and_invalid_targets_without_temp_files() {
         let dir = TempTestDir::new("dir_reject");
@@ -486,6 +487,7 @@ mod tests {
         cache.unwatch_root(&canon_dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn write_atomic_rejects_ads_device_and_fast_fails_readonly() {
         let dir = TempTestDir::new("ads_dev_ro");

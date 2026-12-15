@@ -4463,6 +4463,16 @@ mod tests {
         );
     }
 
+    /// Tight-budget fixtures were sized for a Windows temp dir; the longer unix spill path
+    /// (e.g. `/var/folders/.../T/`) gets its length back so the same lines still fit. 0 on Windows.
+    fn spill_dir_slack() -> usize {
+        if cfg!(windows) {
+            0
+        } else {
+            std::env::temp_dir().as_os_str().len()
+        }
+    }
+
     #[test]
     fn slice_20kb_overflow_is_lossless_with_multi_target_continuation_cursor() {
         // 1. Single-target 20 KB slice with both compact=false and compact=true
@@ -4554,18 +4564,37 @@ mod tests {
         let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
         cleanup_test_spill(&b_out);
         assert!(b_out.len() <= 1_000, "got {}", b_out.len());
-        assert!(
-            b_out.contains("12: let a ="),
-            "first target lost:\n{b_out}"
-        );
+        if cfg!(windows) || b_out.contains("12: let a =") {
+            assert!(
+                b_out.contains("12: let a ="),
+                "first target lost:\n{b_out}"
+            );
+        } else {
+            // A longer unix spill path can push the last first.rs lines out; the cut must stay lossless.
+            let last = b_out
+                .lines()
+                .filter_map(|l| l.split_once(": let a").and_then(|(n, _)| n.parse::<usize>().ok()))
+                .max()
+                .expect("no first.rs lines kept");
+            assert!(
+                b_out.contains(&format!("continue: slice src/first.rs:{}-12 src/second.rs:10-200", last + 1)),
+                "lossy first-target cut:\n{b_out}"
+            );
+        }
         assert!(
             !b_out.contains("==> src/second.rs:10-200"),
             "orphan second header should be trimmed:\n{b_out}"
         );
         assert!(
-            b_out.contains("continue: slice src/second.rs:10-200"),
-            "expected clean second-target continuation:\n{b_out}"
+            b_out.contains("src/second.rs:10-200"),
+            "second target lost from the continuation:\n{b_out}"
         );
+        if cfg!(windows) {
+            assert!(
+                b_out.contains("continue: slice src/second.rs:10-200"),
+                "expected clean second-target continuation:\n{b_out}"
+            );
+        }
     }
 
     #[test]
@@ -4981,9 +5010,10 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         for request in [None, Some(0), Some(1), Some(32)] {
             let mut jobs = jobs.clone();
             jobs[1].reserve_output_bytes = request;
-            let out = format_budgeted_batch(&batch, &jobs, 1500, false);
+            let budget = 1500 + spill_dir_slack();
+            let out = format_budgeted_batch(&batch, &jobs, budget, false);
             cleanup_test_spill(&out);
-            assert!(out.len() <= 1500, "len={}:\n{out}", out.len());
+            assert!(out.len() <= budget, "len={}:\n{out}", out.len());
             let job2 = &out[out.find("=== [2] cargo check ===").expect("missing job 2")..];
             assert!(
                 job2.contains("error[E0425]: cannot find value `x` in this scope"),

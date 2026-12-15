@@ -10,7 +10,15 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod output;
+mod runner_common;
+#[cfg(unix)]
+mod runner_unix;
+#[cfg(windows)]
 mod runner_win;
+#[cfg(unix)]
+use runner_unix as runner;
+#[cfg(windows)]
+use runner_win as runner;
 mod session;
 mod shell;
 mod ui;
@@ -1122,7 +1130,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 agents,
                 metrics::now_unix_ms(),
                 alerts_since_ms,
-            );
+            )
+            .map_err(anyhow::Error::msg)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {

@@ -6,9 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(windows)]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -915,46 +913,57 @@ fn acquire_ledger_lock_with_timeout(
         .truncate(false)
         .open(&lock_path)
         .ok()?;
-    #[cfg(windows)]
-    {
-        let flags =
-            LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
-        let deadline = Instant::now() + timeout;
-        let mut backoff_ms = 2u64;
-        loop {
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle() as HANDLE,
-                    flags,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut ov,
-                )
-            };
-            if ok != 0 {
-                return Some(LedgerLockGuard { file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let sleep_dur =
-                Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(now));
-            thread::sleep(sleep_dur);
-            backoff_ms = (backoff_ms * 2).min(10);
+    let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
+    loop {
+        match try_lock_once(&file, exclusive) {
+            Some(true) => return Some(LedgerLockGuard { file }),
+            Some(false) => {}
+            None => return None,
         }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let sleep_dur =
+            Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(now));
+        thread::sleep(sleep_dur);
+        backoff_ms = (backoff_ms * 2).min(10);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (exclusive, timeout);
-        Some(LedgerLockGuard { file })
+}
+
+/// One non-blocking lock attempt: `Some(true)` locked, `Some(false)` held by another, `None` error.
+#[cfg(windows)]
+fn try_lock_once(file: &File, exclusive: bool) -> Option<bool> {
+    let flags = LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as HANDLE,
+            flags,
+            0,
+            u32::MAX,
+            u32::MAX,
+            &mut ov,
+        )
+    };
+    if ok != 0 {
+        return Some(true);
     }
+    let err = std::io::Error::last_os_error();
+    (err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)).then_some(false)
+}
+
+/// One non-blocking `flock` attempt; the lock is released when the guard's `File` closes.
+/// `File::try_lock` needs Rust 1.89, above this crate's MSRV.
+#[cfg(not(windows))]
+fn try_lock_once(file: &File, exclusive: bool) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let op = libc::LOCK_NB | if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+    if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+        return Some(true);
+    }
+    (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(false)
 }
 
 fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
@@ -1122,6 +1131,11 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         return Vec::new();
     }
     let _lock = acquire_ledger_lock(path, false);
+    // flock is advisory: on a timeout, read nothing (as a Windows read of a locked range does).
+    #[cfg(not(windows))]
+    if _lock.is_none() {
+        return Vec::new();
+    }
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -1194,7 +1208,7 @@ pub struct LedgerWindowRead {
 /// to contribute to the total count and client set. Line acceptance matches
 /// `read_events_from_path` (one exception: a line with invalid UTF-8 is
 /// skipped here, while the whole-file read returns nothing at all).
-pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> Result<LedgerWindowRead, String> {
     use std::io::{BufRead, BufReader};
     let mut out = LedgerWindowRead {
         events: Vec::new(),
@@ -1202,11 +1216,15 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
         all_clients: HashSet::new(),
     };
     if !path.exists() && !ledger_lock_path(path).exists() {
-        return out;
+        return Ok(out);
     }
     let _lock = acquire_ledger_lock(path, false);
+    #[cfg(not(windows))]
+    if _lock.is_none() {
+        return Err("metrics ledger busy; try again".to_string());
+    }
     let Ok(file) = File::open(path) else {
-        return out;
+        return Ok(out);
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut raw: Vec<u8> = Vec::with_capacity(512);
@@ -1238,7 +1256,7 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Earliest event timestamp a snapshot for `window` / `date_range` at
@@ -1272,9 +1290,9 @@ pub fn aggregate_ledger_windowed(
     agents: Vec<AgentStatus>,
     now_ms: u64,
     alerts_since_ms: u64,
-) -> DashboardSnapshot {
-    let ledger = read_events_from_path_window(path, snapshot_min_ts(window, date_range, now_ms));
-    aggregate_inner(
+) -> Result<DashboardSnapshot, String> {
+    let ledger = read_events_from_path_window(path, snapshot_min_ts(window, date_range, now_ms))?;
+    Ok(aggregate_inner(
         &ledger.events,
         LedgerTotals {
             total_events: ledger.total_events,
@@ -1287,7 +1305,7 @@ pub fn aggregate_ledger_windowed(
         agents,
         now_ms,
         alerts_since_ms,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -4843,7 +4861,6 @@ mod tests {
         assert!(crosses_rotate_boundary(64, 64));
     }
 
-    #[cfg(windows)]
     #[test]
     fn ledger_lock_times_out_promptly_when_contended_and_recovers_after_release() {
         let path = std::env::temp_dir().join(format!(
@@ -6153,7 +6170,7 @@ mod tests {
         let full_events = read_events_from_path(&path);
         assert_eq!(full_events.len(), 8);
 
-        let windowed = read_events_from_path_window(&path, now - 24 * hour);
+        let windowed = read_events_from_path_window(&path, now - 24 * hour).unwrap();
         assert_eq!(windowed.total_events, 8);
         assert_eq!(windowed.events.len(), 5, "only in-window events are materialized");
         assert!(windowed.all_clients.contains("codex"));
@@ -6188,7 +6205,8 @@ mod tests {
                         agents(),
                         now,
                         alerts_since,
-                    );
+                    )
+                    .unwrap();
                     assert_eq!(
                         serde_json::to_value(&full).unwrap(),
                         serde_json::to_value(&win).unwrap(),
@@ -6208,7 +6226,8 @@ mod tests {
             agents(),
             now,
             0,
-        );
+        )
+        .unwrap();
         assert_eq!(snap.total_ledger_events, 8);
         let idle: Vec<Option<String>> = snap
             .alerts
@@ -6220,7 +6239,7 @@ mod tests {
 
         let missing_path = path.with_extension("missing.jsonl");
         let _ = fs::remove_file(&missing_path);
-        let empty = read_events_from_path_window(&missing_path, 0);
+        let empty = read_events_from_path_window(&missing_path, 0).unwrap();
         assert_eq!(empty.total_events, 0);
         assert!(empty.events.is_empty());
 
@@ -6238,5 +6257,25 @@ mod tests {
         assert_eq!(snap.recent.len(), 50);
         assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
         assert_eq!(snap.recent[0].ts, now - 1_000);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn windowed_read_reports_busy_while_the_exclusive_lock_is_held() {
+        let path = std::env::temp_dir().join(format!("fastsh-metrics-busy-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "").unwrap();
+        let guard = acquire_ledger_lock_with_timeout(&path, true, Duration::from_millis(50))
+            .expect("exclusive lock");
+        let err = read_events_from_path_window(&path, 0).err().expect("contended read must fail");
+        assert_eq!(err, "metrics ledger busy; try again");
+        drop(guard);
+        assert!(read_events_from_path_window(&path, 0).is_ok(), "released lock must read");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_lock_path(&path));
     }
 }

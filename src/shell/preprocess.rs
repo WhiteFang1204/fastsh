@@ -60,12 +60,13 @@ enum PathRewritePolicy {
 }
 
 impl PathRewritePolicy {
+    // Unix paths need no MSYS (`/c/x`) or Windows (`/dev/null` -> `NUL`) rewrites.
     fn suppress_msys(self) -> bool {
-        !matches!(self, Self::Normal)
+        !cfg!(windows) || !matches!(self, Self::Normal)
     }
 
     fn suppress_win(self) -> bool {
-        matches!(self, Self::SuppressAll)
+        !cfg!(windows) || matches!(self, Self::SuppressAll)
     }
 }
 
@@ -4450,7 +4451,7 @@ fn collect_sequence_inner(
                         .to_string(),
                 );
             }
-            if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
+            if cfg!(windows) && ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
                 let upper = ev.name.to_ascii_uppercase();
                 if upper == "PWD"
                     || std::env::var_os(&ev.name).is_some()
@@ -4828,8 +4829,11 @@ fn collect_word_subcommands(
 
 /// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
 /// whereas `Sequence::ShellVar` stores them verbatim. Uppercasing assignment names
-/// keeps `$name` expansion consistent on Windows.
+/// keeps `$name` expansion consistent on Windows. Unix `deno_task_shell` keeps case, so this is a no-op there.
 pub(super) fn uppercase_var_names(list: &mut SequentialList) {
+    if !cfg!(windows) {
+        return;
+    }
     for item in &mut list.items {
         uppercase_sequence(&mut item.sequence);
     }
@@ -5288,6 +5292,7 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_command_cow_borrows_when_no_rewrite_trigger() {
         for cmd in [
@@ -5408,6 +5413,7 @@ mod tests {
         assert!(err.contains("unsupported redirection"), "{err}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn output_redirect_targets_reject_win32_aliases() {
         for ok in ["out.txt", "NUL", "nul", "/dev/null", "C:/x/y.txt", "../a.txt", "sub/b.log", ""] {

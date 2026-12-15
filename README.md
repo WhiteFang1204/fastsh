@@ -103,6 +103,26 @@ cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
 
+## macOS (build from source)
+
+`fastsh` also runs on macOS (Apple silicon and Intel): the MCP server (`run`, `run_batch`, `session`), the built-ins, `fetch`/`websearch`, `doctor`, `stats`, `ui`, and `install`/`uninstall` for Claude Code and Claude Desktop. There is no macOS release asset yet, so build it with Rust 1.88 or later:
+
+```bash
+cargo build --release --locked
+./target/release/fastsh doctor
+./target/release/fastsh install --only claude-code,claude-desktop --with-rules
+```
+
+`install` copies the binary to `~/Library/Application Support/fastsh/fastsh` and points both agents at that copy. Commands run under `/bin/sh` semantics: paths and environment names are case-sensitive, and only `/dev/null` is the null device (`NUL` is an ordinary file name).
+
+Windows-only for now:
+
+- `fastsh update` (rebuild from source, then run `fastsh install` again).
+- The file cache and its directory watcher (every read goes to disk).
+- The Start Menu shortcut, MSIX path resolution, and the WinINET proxy lookup (`HTTPS_PROXY`/`HTTP_PROXY` still apply).
+
+Known limit: `fastsh` stops a command's helpers through its process group. A helper that calls `setsid()` leaves the group and can outlive the command. For `run`, `fastsh` still closes its pipes after 150 ms, so the call returns. A `session` keeps reading until that helper closes its pipes or you kill the session.
+
 ---
 
 ## Security Boundaries & Opt-Outs
