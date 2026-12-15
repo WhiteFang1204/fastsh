@@ -10,6 +10,8 @@
 //!   managed paths (`scoop`, `winget`, `WindowsApps`).
 //! - Performs Windows rename-while-running atomic swap (`exe -> exe.old.<pid>`, `tmp -> exe`)
 //!   with automatic rollback on failure, and sweeps leftover `.old.*`/`.tmp.*` files.
+// Only `run_update` is Windows-only; the helpers stay compiled (and tested) everywhere.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -43,6 +45,7 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
+#[cfg(windows)]
 fn current_asset_name() -> Result<&'static str, String> {
     if cfg!(target_arch = "x86_64") {
         Ok("fastsh-windows-x86_64.exe")
@@ -395,6 +398,13 @@ fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Self-update ships Windows release assets only; other platforms build from source.
+#[cfg(not(windows))]
+pub async fn run_update(_check_only: bool) -> Result<String, String> {
+    Err("fastsh update is Windows-only; on macOS run `cargo build --release` and then `fastsh install` again".to_string())
+}
+
+#[cfg(windows)]
 pub async fn run_update(check_only: bool) -> Result<String, String> {
     let current_str = env!("CARGO_PKG_VERSION");
     let current_ver = parse_semver(current_str)

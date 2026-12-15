@@ -2608,7 +2608,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                     Err(e)
                 }
             }
-            Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
+            Err(e) if is_cross_device(&e) && !src_is_sym => {
                 if src.is_dir() {
                     copy_dir_recursive(&src, &target, ctx.root.as_deref())
                         .and_then(|()| fs::remove_dir_all(&src))
@@ -2634,6 +2634,15 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
+    }
+}
+
+/// True when a rename failed only because source and target are on different volumes.
+fn is_cross_device(e: &std::io::Error) -> bool {
+    if cfg!(windows) {
+        e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    } else {
+        e.kind() == std::io::ErrorKind::CrossesDevices
     }
 }
 
@@ -2733,6 +2742,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn text_inputs_treat_dev_null_as_empty_file() {
         let dir = temp_dir("devnull_inputs");
@@ -2779,5 +2789,14 @@ mod tests {
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    #[test]
+    fn cross_device_classifier_matches_exdev_only() {
+        assert!(super::is_cross_device(&std::io::Error::from_raw_os_error(libc::EXDEV)));
+        assert!(!super::is_cross_device(&std::io::Error::from_raw_os_error(libc::EEXIST)));
     }
 }

@@ -245,6 +245,7 @@ fn normalize_proxy_uri(raw: &str, default_scheme: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_wininet_proxy_server(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

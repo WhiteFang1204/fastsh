@@ -15,3 +15,12 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
+
+On macOS:
+
+```bash
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings  # Windows still compiles
+cargo build --release --locked && bash scripts/verify-macos.sh target/release/fastsh
+```

@@ -252,13 +252,46 @@ impl BatchOutput {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
+    /// Test fixtures: Windows keeps the original strings; unix uses `/bin/sh` equivalents.
+    const PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
+    /// A slow external child (about 29 s) for the reap tests.
+    const BG_SLEEP: &str = if cfg!(windows) {
+        r#"cmd /c "ping -n 30 127.0.0.1 >nul""#
+    } else {
+        r#"sh -c "sleep 29""#
+    };
+
+    /// Writes an executable shim `name` (Windows: `name.cmd` with `win_body`; unix: `name` with `#!/bin/sh` + `unix_body`, mode 0o755).
+    fn write_shim(dir: &Path, name: &str, win_body: &str, unix_body: &str) -> PathBuf {
+        if cfg!(windows) {
+            let p = dir.join(format!("{name}.cmd"));
+            fs::write(&p, win_body).unwrap();
+            p
+        } else {
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{unix_body}")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+
+    #[cfg(windows)]
     use grep_regex::RegexMatcherBuilder;
 
+    #[cfg(windows)]
     use crate::encoding::EncodingMode;
-    use crate::workspace_cache::{self, CachedFileEntry};
+    use crate::workspace_cache;
+    #[cfg(windows)]
+    use crate::workspace_cache::CachedFileEntry;
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {
         assert_eq!(
@@ -271,6 +304,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_preserves_flags_and_quotes() {
         assert_eq!(preprocess_command("cmd /c echo ok"), "cmd /c echo ok");
@@ -288,6 +322,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn root_fence_allows_inside_and_blocks_escapes() {
         let base = std::env::temp_dir().join(format!("fastsh_root_unit_{}", std::process::id()));
@@ -765,6 +800,7 @@ mod tests {
         fs::remove_dir(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1308,6 +1344,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root_dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rm_empty_dir_preprocess_sort_k_rg_smart_case_and_dag_file_under_root() {
         let base = std::env::temp_dir().join(format!("fastsh_issue6_suite_{}", std::process::id()));
@@ -1441,6 +1478,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn lowercase_shell_vars_and_unset_work_on_windows() {
         for (cmd, want) in [
@@ -1898,7 +1936,12 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_cmd_routes_through_runner_win() {
-        let r = run_command("X=cmd; $X /c echo dyn_win_ok", None, None)
+        let cmd = if cfg!(windows) {
+            "X=cmd; $X /c echo dyn_win_ok"
+        } else {
+            "X=sh; $X -c 'echo dyn_win_ok'"
+        };
+        let r = run_command(cmd, None, None)
             .await
             .unwrap();
         assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
@@ -2387,6 +2430,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn escape_aware_preprocess_handles_trailing_backslash_unc_regex_and_quoted_msys() {
         assert_eq!(
@@ -2525,12 +2569,12 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let bin_dir = base.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(bin_dir.join("awk.cmd"), "@echo off\r\necho external_awk_ok\r\n").unwrap();
-        fs::write(bin_dir.join("jq.cmd"), "@echo off\r\necho external_jq_ok\r\n").unwrap();
+        write_shim(&bin_dir, "awk", "@echo off\r\necho external_awk_ok\r\n", "echo external_awk_ok\n");
+        write_shim(&bin_dir, "jq", "@echo off\r\necho external_jq_ok\r\n", "echo external_jq_ok\n");
         fs::write(base.join("sample.txt"), "hello\n").unwrap();
 
         let cwd = base.to_string_lossy().into_owned();
-        let path_prefix = format!("{};{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let path_prefix = format!("{}{PATH_SEP}{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
 
         let r_awk = run_command(
             &format!("PATH=\"{path_prefix}\" FASTSH_NO_BUILTIN=awk,jq awk '{{print}}' sample.txt"),
@@ -2863,6 +2907,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn track1_repairs_sed_i_arith_min_bracket_optout_and_wc_split_utf8() {
         // 1. `sed -i '' /a/d file` must not mangle `/a/d` into `A:/d`
@@ -3112,6 +3157,7 @@ mod tests {
         assert!(!exec::is_readonly_external("cmd.exe", &os(&["/c", "dir"])));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn unrooted_cd_redirect_invalidates_cached_file_immediately() {
         let base = std::env::temp_dir().join(format!("fastsh_m8_cd_redir_{}", std::process::id()));
@@ -3150,6 +3196,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn external_mutating_command_invalidates_cached_file_for_subsequent_rg() {
         let base = std::env::temp_dir().join(format!("fastsh_m8_ext_inv_{}", std::process::id()));
@@ -3259,20 +3306,22 @@ mod tests {
         let bin_dir = base.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(base.join("sample.txt"), "hello world\nhello again\n").unwrap();
-        fs::write(
-            bin_dir.join("rg.cmd"),
+        write_shim(
+            &bin_dir,
+            "rg",
             "@echo off\r\necho external_rg_fallback %*\r\n",
-        )
-        .unwrap();
-        fs::write(
-            bin_dir.join("sort.cmd"),
+            "echo external_rg_fallback $*\n",
+        );
+        let sort_shim = write_shim(
+            &bin_dir,
+            "sort",
             "@echo off\r\necho external_sort_fallback %*\r\n",
-        )
-        .unwrap();
+            "echo external_sort_fallback $*\n",
+        );
 
         let cwd = base.to_string_lossy().into_owned();
         let path_prefix = format!(
-            "{};{}",
+            "{}{PATH_SEP}{}",
             bin_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
@@ -3345,7 +3394,7 @@ mod tests {
         assert!(exec::is_windows_inbox_trap(std::path::Path::new(
             r"C:\Windows\SysWOW64\find.exe"
         )));
-        assert!(!exec::is_windows_inbox_trap(&bin_dir.join("sort.cmd")));
+        assert!(!exec::is_windows_inbox_trap(&sort_shim));
 
         // 7. Ephemeral CLI runner (`run_cli_command_with_root`) succeeds cleanly on single-shot rg without leaving watched root
         workspace_cache::global().unwatch_root(&base);
@@ -3516,6 +3565,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_external_fast_path_dispatch_cancel_timeout_and_not_found() {
+        const PROBE: &str = if cfg!(windows) { "where.exe cmd.exe" } else { "/usr/bin/true" };
         let base = std::env::temp_dir().join(format!(
             "fastsh_direct_ext_{}",
             std::process::id()
@@ -3525,7 +3575,7 @@ mod tests {
         let cwd = base.to_string_lossy().to_string();
 
         exec::reset_direct_external_hits();
-        let ok = run_command("where.exe cmd.exe", Some(&cwd), None)
+        let ok = run_command(PROBE, Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(ok.exit_code, 0, "stderr: {}", ok.stderr);
@@ -3543,7 +3593,7 @@ mod tests {
         let cancel = CancelHandle::new();
         cancel.cancel();
         let cancelled = run_command_with_root_cancel(
-            "where.exe cmd.exe",
+            PROBE,
             Some(&cwd),
             Some(0),
             None,
@@ -3555,7 +3605,7 @@ mod tests {
         assert!(!cancelled.timed_out);
         assert_eq!(exec::direct_external_hits(), 3);
 
-        let zero_to = run_command("where.exe cmd.exe", Some(&cwd), Some(0))
+        let zero_to = run_command(PROBE, Some(&cwd), Some(0))
             .await
             .unwrap();
         assert_eq!(zero_to.exit_code, 124);
@@ -3624,7 +3674,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fastsh_cap_capture_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let cap = crate::runner_win::MAX_PIPE_CAPTURE_BYTES;
+        let cap = crate::runner::MAX_PIPE_CAPTURE_BYTES;
         let big_len = 18 * 1024 * 1024 + 1;
         {
             let mut f = fs::File::create(base.join("big.txt")).unwrap();
@@ -3719,6 +3769,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn agent_dx_rg_types_test_sed_arith_and_jq() {
         let base = std::env::temp_dir().join(format!(
@@ -3917,6 +3968,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
         let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
@@ -4013,7 +4065,7 @@ mod tests {
 
         // 1. Issue #44: external background child (`cmd & echo started`) returns quickly after foreground finishes
         let r_ext = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & echo started"#,
+            &format!("{BG_SLEEP} & echo started"),
             Some(&cwd),
             Some(5000),
         )
@@ -4061,7 +4113,7 @@ mod tests {
         assert!(r_false.elapsed_ms < 2000, "elapsed={}ms", r_false.elapsed_ms);
 
         let r_exit_fast = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & exit 7"#,
+            &format!("{BG_SLEEP} & exit 7"),
             Some(&cwd),
             Some(5000),
         )
@@ -4072,7 +4124,7 @@ mod tests {
         assert!(r_exit_fast.elapsed_ms < 2500, "elapsed={}ms", r_exit_fast.elapsed_ms);
 
         let r_exit = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; exit 7"#,
+            &format!("{BG_SLEEP} & sleep 0.1; exit 7"),
             Some(&cwd),
             Some(5000),
         )
@@ -4084,7 +4136,7 @@ mod tests {
         assert!(r_exit.elapsed_ms < 2500, "elapsed={}ms", r_exit.elapsed_ms);
 
         let r_errexit = run_command(
-            r#"set -e; cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; false; echo never"#,
+            &format!("set -e; {BG_SLEEP} & sleep 0.1; false; echo never"),
             Some(&cwd),
             Some(5000),
         )
@@ -4255,6 +4307,7 @@ mod tests {
         assert_eq!(arith_ops.stdout.trim(), "1");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn mv_cp_dir_target_safety_and_root_guard() {
         let dir = std::env::temp_dir().join(format!(
@@ -4342,6 +4395,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn leading_spaces_padded_cwd_and_win32_dot_space_guards() {
         let dir = std::env::temp_dir().join(format!(
@@ -4383,6 +4437,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn unicode_namespace_fence_and_display_prefix_parity() {
         let p_plain = std::path::Path::new(r"C:\RÉPO\src\lib.rs");
@@ -4418,6 +4473,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn batch_fail_fast_after_any_and_case_insensitive_file_dep() {
         let batch = run_batch_with_opts(
@@ -4485,6 +4541,7 @@ mod tests {
         assert!(r3.stdout.contains("cleanup_ran"));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn wave2_msys_param_expansion_heredoc_braces_sed_awk_xargs_which() {
         let dir = std::env::temp_dir().join(format!("fastsh_wave2_shell_{}", std::process::id()));
@@ -5201,6 +5258,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn fd_max_results_and_actionable_hints_pr81() {
         let dir = std::env::temp_dir().join(format!("fastsh_fd_max_{}", std::process::id()));
@@ -5265,6 +5323,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_preserves_regex_and_script_patterns_while_rewriting_paths() {
         // Pattern / script / program positions must keep drive-like and UNC-like tokens verbatim,
@@ -5411,6 +5470,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn unquoted_substitution_resumes_the_outer_word_and_path_policy() {
         for word in [
@@ -5467,6 +5527,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn v150_security_heredoc_dev_null_gnu_and_jq_regressions() {
         let base = std::env::temp_dir().join(format!("fastsh_v150_integ_{}", std::process::id()));
@@ -5643,5 +5704,94 @@ mod tests {
         assert_eq!(fs::read(&latin_path).unwrap(), raw_latin);
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("fastsh_shell_unix_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn dev_null_operands_read_as_empty_and_nul_is_an_ordinary_file() {
+        let dir = temp_dir("devnull");
+        fs::write(dir.join("f.txt"), "x y\n").unwrap();
+        fs::write(dir.join("NUL"), "real nul file\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "cat /dev/null",
+            "cat < /dev/null",
+            "awk '{print $1}' /dev/null",
+            "cut -f1 /dev/null",
+            "sort /dev/null",
+            "diff /dev/null /dev/null",
+            "jq . /dev/null",
+            "echo hidden > /dev/null",
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+        }
+        let wc = run_command("wc -l /dev/null", Some(&cwd), None).await.unwrap();
+        assert_eq!(wc.exit_code, 0, "{}", wc.stderr);
+        assert!(wc.stdout.trim_start().starts_with('0'), "{}", wc.stdout);
+        for cmd in ["cat NUL", "cat < NUL"] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.stdout, "real nul file\n", "{cmd}: {}", r.stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dev_null_under_root_allows_io_but_not_unlink_or_touch() {
+        let dir = temp_dir("devnull_root");
+        let root = fence::canonicalize_clean(&dir).unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        for cmd in ["cat < /dev/null", "echo x > /dev/null"] {
+            let r = run_command_with_root(cmd, Some(&cwd), None, Some(&root)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+        }
+        for cmd in ["rm /dev/null", "touch /dev/null"] {
+            let r = run_command_with_root(cmd, Some(&cwd), None, Some(&root)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "{cmd} must be rejected: {}", r.stdout);
+        }
+        assert!(std::path::Path::new("/dev/null").exists());
+        let made = run_command_with_root("touch NUL.txt && rm NUL.txt", Some(&cwd), None, Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(made.exit_code, 0, "{}", made.stderr);
+        assert!(!root.join("NUL.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uncached_cat_sees_an_external_rewrite() {
+        let dir = temp_dir("uncached");
+        let cwd = dir.to_string_lossy().into_owned();
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        assert_eq!(run_command("cat f.txt", Some(&cwd), None).await.unwrap().stdout, "one\n");
+        fs::write(dir.join("f.txt"), "two\n").unwrap();
+        assert_eq!(run_command("cat f.txt", Some(&cwd), None).await.unwrap().stdout, "two\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lowercase_shell_vars_are_distinct_from_env_vars() {
+        let dir = temp_dir("lowervars");
+        let cwd = dir.to_string_lossy().into_owned();
+        let r = run_command("d=build; echo rm -rf $d/x", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.stdout.trim(), "rm -rf build/x", "{}", r.stderr);
+        let r = run_command("echo $(path=1; echo $path)", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout.trim(), "1");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

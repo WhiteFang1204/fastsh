@@ -12,7 +12,7 @@ use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 
 use crate::output;
-use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
+use crate::runner::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
 use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
@@ -310,7 +310,7 @@ impl SessionOutputState {
 
 struct Session {
     pid: u32,
-    job: Arc<OwnedHandle>,
+    job: Arc<runner::JobHandle>,
     stdin_write: Arc<Mutex<Option<OwnedHandle>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     abort_flag: Arc<AtomicBool>,
@@ -471,7 +471,7 @@ fn write_session_input(
             let cursor = state.end_offset();
             drop(state);
             // Once WriteFile starts the input cannot be retracted.
-            runner_win::write_all_handle(handle, input.as_bytes())?;
+            runner::write_all_handle(handle, input.as_bytes())?;
             return Ok(cursor);
         }
         let mut retry = Duration::from_millis(5);
@@ -505,9 +505,9 @@ fn mark_session_closing(shared: &(Mutex<SessionOutputState>, Condvar), reason: C
 fn shutdown_session(mut sess: Session, reason: CloseReason) {
     mark_session_closing(&sess.shared, reason);
     // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
-    runner_win::terminate_job(&sess.job, 1);
+    runner::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
-    runner_win::signal_event(&sess.shutdown_event);
+    runner::signal_event(&sess.shutdown_event);
     drop(lock_unpoisoned(&sess.stdin_write).take());
     if let Some(handle) = sess.pump_thread.take() {
         let _ = handle.join();
@@ -532,6 +532,7 @@ impl SessionManager {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[cfg(test)]
     fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
@@ -720,7 +721,7 @@ impl SessionManager {
 
         self.ensure_capacity_before_spawn()?;
 
-        let env = runner_win::cached_process_env();
+        let env = runner::cached_process_env();
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
         let mut child = match launch {
@@ -735,7 +736,7 @@ impl SessionManager {
         let job = child.job().clone();
         let stdin_h = child.take_stdin_write().expect("stdin_write");
         let abort_flag = Arc::new(AtomicBool::new(false));
-        let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
+        let shutdown_event = Arc::new(runner::create_manual_reset_event()?);
 
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
@@ -921,6 +922,7 @@ impl SessionManager {
         Ok(out)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[cfg(test)]
     pub fn read_opts(
         &self,
@@ -932,6 +934,7 @@ impl SessionManager {
         self.read_opts_cancel(id, wait_ms, wait_for, timeout_ms, None)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[cfg(test)]
     pub fn read_opts_cancel(
         &self,
@@ -1776,16 +1779,25 @@ impl Drop for SessionManager {
     }
 }
 
+/// Windows env keys are case-insensitive; unix keys are exact (`path` is not `PATH`).
+fn env_key_matches(k: &OsString, key: &str) -> bool {
+    if cfg!(windows) {
+        k.to_string_lossy().eq_ignore_ascii_case(key)
+    } else {
+        k.as_os_str() == key
+    }
+}
+
 fn get_env_case_insensitive(env: &HashMap<OsString, OsString>, key: &str) -> Option<String> {
     env.iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .find(|(k, _)| env_key_matches(k, key))
         .map(|(_, v)| v.to_string_lossy().into_owned())
 }
 
 fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, val: &str) {
     let existing: Vec<OsString> = env
         .keys()
-        .filter(|k| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .filter(|k| env_key_matches(k, key))
         .cloned()
         .collect();
     for k in existing {
@@ -1857,7 +1869,8 @@ fn resolve_session_command(
                         if let PipelineInner::Command(c) = &p.inner {
                             if c.redirect.is_some() {
                                 if let CommandInner::Simple(s) = &c.inner {
-                                    if !s.env_vars.is_empty() {
+                                    // `/bin/sh -c` applies env prefixes itself; only cmd.exe cannot.
+                                    if cfg!(windows) && !s.env_vars.is_empty() {
                                         return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
                                     }
                                 }
@@ -1913,7 +1926,7 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
-                                                let prog = runner_win::resolve_executable(
+                                                let prog = runner::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
@@ -1946,7 +1959,7 @@ fn resolve_session_command(
     // Fail closed (#133): anything reaching here runs through raw `cmd.exe`, which cannot apply
     // POSIX env prefixes and would report `'KEY' is not recognized`. This also covers commands
     // the parser rejects (e.g. `KEY=VAL node app.js > out.txt 2>&1`).
-    if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
+    if cfg!(windows) && (starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd)) {
         return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
     }
     Ok(SessionLaunch::CmdRaw(cmd.to_string()))
@@ -2015,6 +2028,26 @@ impl Drop for DoctorTempFixture {
 }
 
 /// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
+/// `Windows`, `macOS <version>` (from `sw_vers`), or the bare OS name elsewhere.
+fn host_os_label() -> String {
+    if cfg!(windows) {
+        return "Windows".to_string();
+    }
+    if cfg!(target_os = "macos") {
+        let version = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|v| !v.is_empty());
+        return match version {
+            Some(v) => format!("macOS {v}"),
+            None => "macOS".to_string(),
+        };
+    }
+    std::env::consts::OS.to_string()
+}
+
 pub async fn run_doctor() -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
@@ -2029,12 +2062,14 @@ pub async fn run_doctor() -> String {
     report.push_str("fastsh doctor\n");
     report.push_str("=============\n");
     report.push_str(&format!("Binary:   {exe_path}\n"));
-    report.push_str(&format!("OS / CPU: Windows · {cpus} logical threads\n"));
+    report.push_str(&format!("OS / CPU: {} · {cpus} logical threads\n", host_os_label()));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
-    if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
-        if is_refs {
+    if let Some((root, fs_name, is_refs)) = runner::inspect_volume(&cwd) {
+        if !cfg!(windows) {
+            report.push_str(&format!("Storage:  {root} ({fs_name})\n"));
+        } else if is_refs {
             report.push_str(&format!(
                 "Storage:  {root} ({fs_name} Dev Drive — optimal for fast builds & Defender async scan)\n"
             ));
@@ -2104,23 +2139,40 @@ pub async fn run_doctor() -> String {
     let temp_cwd_ref = Some(temp_cwd.as_str());
 
     // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
+    // On unix only successful spawns count, so a missing probe binary cannot pose as a fast one.
+    let (ext_cmd, ext_label, baseline_cmd, baseline_label) = if cfg!(windows) {
+        (
+            "cmd /c exit 0",
+            "external (cmd /c exit, median 5):  ",
+            "powershell -NoProfile -NonInteractive -Command exit 0",
+            "powershell 5.1 (-NoProfile):       ",
+        )
+    } else {
+        (
+            "/usr/bin/true",
+            "external (/usr/bin/true, median 5):",
+            "/bin/sh -c 'exit 0'",
+            "sh baseline (/bin/sh -c):         ",
+        )
+    };
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
-        ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        let res = shell::run_command(ext_cmd, temp_cwd_ref, None).await;
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if cfg!(windows) || res.is_ok_and(|o| o.exit_code == 0) {
+            ext_samples.push(ms);
+        }
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
-    let ext_med = ext_samples[2];
+    let ext_note = match ext_samples.get(ext_samples.len() / 2) {
+        Some(med) => format!("{med:.2} ms"),
+        None => "unavailable".to_string(),
+    };
 
-    // 4. PowerShell 5.1 baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
+    // 4. Shell baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
     let ps_t = Instant::now();
-    let ps_res = shell::run_command(
-        "powershell -NoProfile -NonInteractive -Command exit 0",
-        temp_cwd_ref,
-        Some(5000),
-    )
-    .await;
+    let ps_res = shell::run_command(baseline_cmd, temp_cwd_ref, Some(5000)).await;
     let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
     let ps_note = match ps_res {
         Ok(o) if o.exit_code == 0 => {
@@ -2147,8 +2199,8 @@ pub async fn run_doctor() -> String {
         "  piped `| rg` self-test:            {}\n",
         if pipe_ok { "PASS" } else { "FAIL" }
     ));
-    report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
-    report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    report.push_str(&format!("  {ext_label}{ext_note}\n"));
+    report.push_str(&format!("  {baseline_label}{ps_note}\n"));
     report.push_str(&format!(
         "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),
@@ -2176,12 +2228,96 @@ pub async fn run_doctor() -> String {
 mod tests {
     use super::*;
 
+    /// Session fixtures: Windows keeps the original cmd.exe strings; unix uses `/bin/sh` equivalents.
+    mod fx {
+        pub const BANNER_SLEEP: &str = if cfg!(windows) {
+            "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul"
+        } else {
+            "sh -c 'echo BEFORE_TOKEN; sleep 1'"
+        };
+        pub const ECHO_NO_RUN: &str = if cfg!(windows) {
+            "cmd /c echo should_not_run"
+        } else {
+            "sh -c 'echo should_not_run'"
+        };
+        pub const EXIT0: &str = if cfg!(windows) { "cmd /c exit 0" } else { "sh -c 'exit 0'" };
+        pub const EXIT2: &str = if cfg!(windows) { "cmd /c exit 2" } else { "sh -c 'exit 2'" };
+        pub const EXIT7: &str = if cfg!(windows) { "cmd /c exit 7" } else { "sh -c 'exit 7'" };
+        pub const SLEEP3: &str = if cfg!(windows) {
+            "cmd /c ping -n 4 127.0.0.1 >nul"
+        } else {
+            "sleep 3"
+        };
+        pub const SLEEP4: &str = if cfg!(windows) {
+            "cmd /c ping -n 5 127.0.0.1 >nul"
+        } else {
+            "sleep 4"
+        };
+        pub const OUT_ERR_EXIT3: &str = if cfg!(windows) {
+            "cmd /c \"echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3\""
+        } else {
+            "sh -c 'echo SESS_OUT; echo SESS_ERR 1>&2; exit 3'"
+        };
+        /// Interactive shell fed by stdin.
+        pub const REPL: &str = if cfg!(windows) { "cmd /q" } else { "sh" };
+        /// CRLF output: `DONE_STEP\r\nPS_READY`.
+        pub const CRLF_STEPS: &str = if cfg!(windows) {
+            "cmd /c echo DONE_STEP&&echo PS_READY"
+        } else {
+            "sh -c \"printf 'DONE_STEP\\r\\nPS_READY\\r\\n'\""
+        };
+        pub const START_BANNER: &str = if cfg!(windows) {
+            r#"cmd /c "ping -n 1 127.0.0.1 >nul & echo START_BANNER_77""#
+        } else {
+            "sh -c 'sleep 0.2; echo START_BANNER_77'"
+        };
+        pub const REAP_FINAL: &str = if cfg!(windows) {
+            r#"cmd /c "ping -n 2 127.0.0.1 >nul & echo REAP_FINAL_77""#
+        } else {
+            "sh -c 'sleep 1; echo REAP_FINAL_77'"
+        };
+        pub const ENV_PORT: &str = if cfg!(windows) {
+            "PORT=3456 cmd /c \"echo PORT=%PORT% & ping -n 2 127.0.0.1 >nul\""
+        } else {
+            "PORT=3456 sh -c 'echo PORT=$PORT; sleep 1'"
+        };
+        pub const URL_ARGS: &str = if cfg!(windows) {
+            "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]"
+        } else {
+            "sh -c 'echo http://127.0.0.1:3000/q?a=1 item[0]'"
+        };
+        pub const QUERY_BRACKET: &str = if cfg!(windows) {
+            "cmd /c echo query?x=1 arr[0]"
+        } else {
+            "sh -c 'echo query?x=1 arr[0]'"
+        };
+        macro_rules! repl_ready {
+            ($name:ident, $tok:literal) => {
+                /// Interactive shell that first prints the ready token.
+                pub const $name: &str = if cfg!(windows) {
+                    concat!(r#"cmd /Q /K "echo "#, $tok, "\"")
+                } else {
+                    concat!("sh -c 'echo ", $tok, "; exec sh'")
+                };
+            };
+        }
+        repl_ready!(REPL_LIVE_READY, "LIVE_READY");
+        repl_ready!(REPL_SESS_READY, "SESS_READY");
+        repl_ready!(REPL_S1_READY, "S1_READY");
+        repl_ready!(REPL_S2_READY, "S2_READY");
+        repl_ready!(REPL_ADM_READY, "ADM_READY");
+        repl_ready!(REPL_INPUT_READY, "INPUT_READY");
+        repl_ready!(REPL_CURSOR_READY, "CURSOR_READY");
+        repl_ready!(REPL_Q_READY, "Q_READY");
+        repl_ready!(REPL_KR_READY, "KR_READY");
+    }
+
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
         let mgr = SessionManager::new();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                fx::BANNER_SLEEP,
                 None,
                 None,
                 Some("BEFORE_TOKEN"),
@@ -2204,7 +2340,7 @@ mod tests {
         let mgr = Arc::new(SessionManager::new());
         let out = mgr
             .start_with_root_opts(
-                "cmd /c ping -n 4 127.0.0.1 >nul",
+                fx::SLEEP3,
                 None,
                 None,
                 None,
@@ -2246,7 +2382,7 @@ mod tests {
         // Pre-existing listener must fail before spawning.
         let err = mgr
             .start_with_root_opts(
-                "cmd /c echo should_not_run",
+                fx::ECHO_NO_RUN,
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -2264,7 +2400,7 @@ mod tests {
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c exit 7",
+                fx::EXIT7,
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -2285,11 +2421,11 @@ mod tests {
         assert!(mgr.list().unwrap().contains("0 sessions"));
 
         let s1 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(fx::SLEEP4, None, None, None, Some(20))
             .unwrap();
         let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
         let s2 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(fx::SLEEP4, None, None, None, Some(20))
             .unwrap();
         let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
 
@@ -2299,7 +2435,7 @@ mod tests {
 
         // 3rd live session must fail with MAX_SESSIONS limit.
         let err = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(fx::SLEEP4, None, None, None, Some(20))
             .unwrap_err();
         assert!(err.contains("maximum active sessions"), "got: {err}");
 
@@ -2308,10 +2444,10 @@ mod tests {
 
         // Start 2 short-lived sessions that exit quickly, then start a 3rd: auto-reap must free slots!
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(fx::EXIT0, None, None, None, Some(200))
             .unwrap();
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(fx::EXIT0, None, None, None, Some(200))
             .unwrap();
         // Wait briefly for watch_threads to record exit.
         let dl = Instant::now() + Duration::from_secs(2);
@@ -2322,7 +2458,7 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         let s5 = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(fx::EXIT0, None, None, None, Some(200))
             .unwrap();
         assert!(s5.contains("started"));
     }
@@ -2331,7 +2467,7 @@ mod tests {
     fn session_manager_drop_handles_poisoned_mutex_without_panic() {
         let mgr = Arc::new(SessionManager::new());
         let _ = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(fx::SLEEP4, None, None, None, Some(20))
             .unwrap();
         let mgr_poison = mgr.clone();
         let _ = thread::spawn(move || {
@@ -2349,7 +2485,7 @@ mod tests {
         let mgr = SessionManager::new();
         let mut combined = mgr
             .start_with_root_opts(
-                "cmd /c \"echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3\"",
+                fx::OUT_ERR_EXIT3,
                 None,
                 None,
                 None,
@@ -2374,7 +2510,7 @@ mod tests {
     fn session_interactive_write_and_read_roundtrip() {
         let mgr = SessionManager::new();
         let started = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(fx::REPL, None, None, None, Some(150))
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
 
@@ -2399,7 +2535,7 @@ mod tests {
         let mgr = SessionManager::new();
         let started = mgr
             .start_with_root_opts(
-                "cmd /c ping -n 5 127.0.0.1 >nul",
+                fx::SLEEP4,
                 None,
                 None,
                 Some("NEVER_MATCHES"),
@@ -2426,7 +2562,7 @@ mod tests {
         mgr.kill(&id).unwrap();
 
         let repl = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(fx::REPL, None, None, None, Some(150))
             .unwrap();
         let repl_id = repl.split_whitespace().nth(1).unwrap().to_string();
         let write_out = mgr
@@ -2448,7 +2584,7 @@ mod tests {
 
         // Exited process must report `exited <code>`, never `session still running`.
         let exited = mgr
-            .start_with_root_opts("cmd /c exit 2", None, None, Some("NEVER_MATCHES"), Some(5000))
+            .start_with_root_opts(fx::EXIT2, None, None, Some("NEVER_MATCHES"), Some(5000))
             .unwrap();
         assert!(exited.contains("exited 2"), "got: {exited:?}");
         assert!(!exited.contains("session still running"), "got: {exited:?}");
@@ -2466,16 +2602,31 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let npm_shim = base.join("npm.cmd");
-        std::fs::write(&npm_shim, "@echo off\r\necho PORT=%PORT% ARGS=%*\r\n").unwrap();
+        let npm_name = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        let npm_shim = base.join(npm_name);
+        let npm_body = if cfg!(windows) {
+            "@echo off\r\necho PORT=%PORT% ARGS=%*\r\n"
+        } else {
+            "#!/bin/sh\necho PORT=$PORT ARGS=$*\n"
+        };
+        std::fs::write(&npm_shim, npm_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&npm_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
-        let mut env = runner_win::cached_process_env();
+        let mut env = runner::cached_process_env();
         let orig_path = env
             .iter()
             .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
             .map(|(_, v)| v.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let new_path = format!("{};{orig_path}", base.display());
+        let new_path = format!(
+            "{}{}{orig_path}",
+            base.display(),
+            if cfg!(windows) { ';' } else { ':' }
+        );
         set_env_case_insensitive(&mut env, "PATH", &new_path);
         set_env_case_insensitive(&mut env, "port", "9999");
 
@@ -2483,7 +2634,7 @@ mod tests {
             SessionLaunch::Direct(prog, args, launch_env) => {
                 assert!(
                     prog.file_name()
-                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("npm.cmd")),
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(npm_name)),
                     "unexpected prog: {}",
                     prog.display()
                 );
@@ -2505,7 +2656,7 @@ mod tests {
             .unwrap()
         {
             SessionLaunch::Direct(prog, args, launch_env) => {
-                assert!(prog.ends_with("npm.cmd"));
+                assert!(prog.ends_with(npm_name));
                 assert_eq!(
                     args,
                     vec![OsString::from("run"), OsString::from("dev")]
@@ -2525,22 +2676,19 @@ mod tests {
         }
 
         match resolve_session_command(
-            "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]",
+            fx::URL_ARGS,
             &base,
             &env,
         )
         .unwrap()
         {
             SessionLaunch::Direct(_, args, _) => {
-                assert_eq!(
-                    args,
-                    vec![
-                        OsString::from("/c"),
-                        OsString::from("echo"),
-                        OsString::from("http://127.0.0.1:3000/q?a=1"),
-                        OsString::from("item[0]"),
-                    ]
-                );
+                let expected: Vec<&str> = if cfg!(windows) {
+                    vec!["/c", "echo", "http://127.0.0.1:3000/q?a=1", "item[0]"]
+                } else {
+                    vec!["-c", "echo http://127.0.0.1:3000/q?a=1 item[0]"]
+                };
+                assert_eq!(args, expected.into_iter().map(OsString::from).collect::<Vec<_>>());
             }
             SessionLaunch::CmdRaw(raw) => {
                 panic!("?/[ args must NOT fall back to CmdRaw: {raw}");
@@ -2555,7 +2703,7 @@ mod tests {
         let mgr = SessionManager::new();
         let started = mgr
             .start_with_root_opts(
-                "PORT=3456 cmd /c \"echo PORT=%PORT% & ping -n 2 127.0.0.1 >nul\"",
+                fx::ENV_PORT,
                 None,
                 None,
                 Some("PORT=3456"),
@@ -2568,7 +2716,7 @@ mod tests {
 
         let qb = mgr
             .start_with_root_opts(
-                "cmd /c echo query?x=1 arr[0]",
+                fx::QUERY_BRACKET,
                 None,
                 None,
                 Some(r"query\?x=1 arr\[0\]"),
@@ -2729,6 +2877,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
         let shared = Arc::new((
@@ -2769,7 +2918,7 @@ mod tests {
         );
 
         // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
-        let env = runner_win::cached_process_env();
+        let env = runner::cached_process_env();
         let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
         {
             Err(e) => e,
@@ -3194,7 +3343,7 @@ mod tests {
         let mgr = SessionManager::new();
         let started = mgr
             .start_with_root_opts(
-                r#"cmd /Q /K "echo LIVE_READY""#,
+                fx::REPL_LIVE_READY,
                 None,
                 None,
                 Some("LIVE_READY"),
@@ -3389,6 +3538,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn session_shared(mgr: &SessionManager, id: &str) -> Arc<(Mutex<SessionOutputState>, Condvar)> {
         lock_unpoisoned(&mgr.sessions).get(id).unwrap().shared.clone()
     }
@@ -3400,6 +3550,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn wait_queue_len(shared: &Arc<(Mutex<SessionOutputState>, Condvar)>, len: usize) {
         let dl = Instant::now() + Duration::from_secs(2);
         while lock_unpoisoned(&shared.0).consumer_queue.len() < len {
@@ -3476,7 +3627,7 @@ mod tests {
         let mgr = SessionManager::new();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c echo DONE_STEP&&echo PS_READY",
+                fx::CRLF_STEPS,
                 None,
                 None,
                 Some(r"DONE_STEP\r\nPS_READY"),
@@ -3629,9 +3780,10 @@ mod tests {
         assert!(!cache.contains_key(&long));
     }
 
+    #[cfg(windows)]
     #[test]
     fn env_prefixed_command_never_falls_back_to_raw_cmd_issue133() {
-        let env = runner_win::cached_process_env();
+        let env = runner::cached_process_env();
         let dir = std::env::temp_dir();
         for cmd in [
             "FASTSH_REPRO=demo node app.js > out.txt 2>&1",
@@ -3659,7 +3811,7 @@ mod tests {
         let mgr = Arc::new(SessionManager::new());
         let started = mgr
             .start_with_root_opts(
-                r#"cmd /Q /K "echo SESS_READY""#,
+                fx::REPL_SESS_READY,
                 None,
                 None,
                 Some("SESS_READY"),
@@ -3745,11 +3897,11 @@ mod tests {
     fn fire_and_forget_write_wakes_blocked_read_and_start_output_is_not_stolen() {
         let mgr = Arc::new(SessionManager::new());
         let s1 = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo S1_READY""#, None, None, Some("S1_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_S1_READY, None, None, Some("S1_READY"), Some(5_000))
             .expect("start s1");
         let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
         let s2 = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo S2_READY""#, None, None, Some("S2_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_S2_READY, None, None, Some("S2_READY"), Some(5_000))
             .expect("start s2");
         let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
         let shared1 = session_shared(&mgr, &id1);
@@ -3778,7 +3930,7 @@ mod tests {
         let mgr_start = mgr.clone();
         let t_start = thread::spawn(move || {
             mgr_start.start_with_root_opts(
-                r#"cmd /c "ping -n 1 127.0.0.1 >nul & echo START_BANNER_77""#,
+                fx::START_BANNER,
                 None,
                 None,
                 Some("START_BANNER_77"),
@@ -3812,7 +3964,7 @@ mod tests {
     fn queued_read_reports_busy_and_gets_full_wait_budget_after_admission() {
         let mgr = Arc::new(SessionManager::new());
         let started = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo ADM_READY""#, None, None, Some("ADM_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_ADM_READY, None, None, Some("ADM_READY"), Some(5_000))
             .expect("start cmd");
         let id = started.split_whitespace().nth(1).unwrap().to_string();
         let shared = session_shared(&mgr, &id);
@@ -3857,7 +4009,7 @@ mod tests {
 
         let mgr = Arc::new(SessionManager::new());
         let started = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo INPUT_READY""#, None, None, Some("INPUT_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_INPUT_READY, None, None, Some("INPUT_READY"), Some(5_000))
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_owned();
         let (stdin, shared) = {
@@ -3929,7 +4081,7 @@ mod tests {
     fn stdin_cursor_includes_output_arriving_during_contention() {
         let mgr = SessionManager::new();
         let started = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo CURSOR_READY""#, None, None, Some("CURSOR_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_CURSOR_READY, None, None, Some("CURSOR_READY"), Some(5_000))
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_owned();
         let (stdin, shared) = {
@@ -3979,7 +4131,7 @@ mod tests {
     fn queued_write_timeout_and_cancel_do_not_send_stdin_and_holder_cancel_preserves_buffer() {
         let mgr = Arc::new(SessionManager::new());
         let started = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo Q_READY""#, None, None, Some("Q_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_Q_READY, None, None, Some("Q_READY"), Some(5_000))
             .expect("start cmd");
         let id = started.split_whitespace().nth(1).unwrap().to_string();
         let shared = session_shared(&mgr, &id);
@@ -4050,7 +4202,7 @@ mod tests {
     fn kill_during_regex_snapshot_gap_avoids_deadlock_fake_hit_and_duplicate_tail() {
         let mgr = Arc::new(SessionManager::new());
         let started = mgr
-            .start_with_root_opts(r#"cmd /Q /K "echo KR_READY""#, None, None, Some("KR_READY"), Some(5_000))
+            .start_with_root_opts(fx::REPL_KR_READY, None, None, Some("KR_READY"), Some(5_000))
             .expect("start cmd");
         let id = started.split_whitespace().nth(1).unwrap().to_string();
         let shared = session_shared(&mgr, &id);
@@ -4165,7 +4317,7 @@ mod tests {
         let mgr = Arc::new(SessionManager::with_max_sessions(1));
         let s1 = mgr
             .start_with_root_opts(
-                r#"cmd /c "ping -n 2 127.0.0.1 >nul & echo REAP_FINAL_77""#,
+                fx::REAP_FINAL,
                 None,
                 None,
                 None,
@@ -4187,7 +4339,7 @@ mod tests {
         let th_r = thread::spawn(move || m_r.read_opts(&id1_r, Some(5_000), None, None));
         wait_queue_len(&shared1, 2);
         let s2 = mgr
-            .start_with_root_opts(r#"cmd /c exit 0"#, None, None, None, Some(50))
+            .start_with_root_opts(fx::EXIT0, None, None, None, Some(50))
             .expect("start s2 should reap exited s1");
         assert_eq!(lock_unpoisoned(&shared1.0).close_reason, CloseReason::Reaped);
         drop(holder);
@@ -4200,5 +4352,76 @@ mod tests {
         if let Some(id2) = s2.split_whitespace().nth(1) {
             let _ = mgr.kill(id2);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    fn session_id(out: &str) -> String {
+        out.split_whitespace().nth(1).expect("session id").to_string()
+    }
+
+    #[test]
+    fn sh_session_wait_for_banner_then_kill() {
+        let mgr = SessionManager::new();
+        let out = mgr
+            .start_with_root_opts(
+                "sh -c 'echo BEFORE_TOKEN; sleep 5'",
+                None,
+                None,
+                Some("BEFORE_TOKEN"),
+                Some(3000),
+            )
+            .unwrap();
+        assert!(out.contains("BEFORE_TOKEN"), "{out}");
+        assert!(!out.contains("wait_for timed out"), "{out}");
+        assert!(mgr.kill(&session_id(&out)).unwrap().contains("killed"));
+    }
+
+    #[test]
+    fn cat_session_echoes_written_stdin() {
+        let mgr = SessionManager::new();
+        let id = session_id(&mgr.start_with_root_opts("cat", None, None, None, Some(200)).unwrap());
+        let out = mgr.write_opts(&id, "hi_from_stdin\n", None, Some("hi_from_stdin"), Some(3000)).unwrap();
+        assert!(out.contains("hi_from_stdin"), "{out}");
+        assert!(mgr.kill(&id).unwrap().contains("killed"));
+    }
+
+    #[test]
+    fn env_keys_are_exact_and_env_prefix_with_redirect_runs_under_sh() {
+        let mut env: HashMap<OsString, OsString> = HashMap::new();
+        env.insert(OsString::from("Path"), OsString::from("/x"));
+        assert!(!env_key_matches(&OsString::from("Path"), "PATH"));
+        assert_eq!(get_env_case_insensitive(&env, "PATH"), None);
+        set_env_case_insensitive(&mut env, "PATH", "/y");
+        assert_eq!(get_env_case_insensitive(&env, "Path").as_deref(), Some("/x"));
+        assert_eq!(get_env_case_insensitive(&env, "PATH").as_deref(), Some("/y"));
+
+        let dir = std::env::temp_dir().join(format!("fastsh_session_unix_env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch = resolve_session_command(
+            "FASTSH_REPRO=demo sh -c 'echo $FASTSH_REPRO' > out.txt 2>&1",
+            &dir,
+            &runner::cached_process_env(),
+        )
+        .unwrap();
+        assert!(matches!(launch, SessionLaunch::CmdRaw(_)));
+
+        let mgr = SessionManager::new();
+        let out = mgr
+            .start_with_root_opts(
+                "FASTSH_REPRO=demo sh -c 'echo $FASTSH_REPRO' > out.txt 2>&1",
+                Some(&dir.to_string_lossy()),
+                None,
+                None,
+                Some(3000),
+            )
+            .unwrap();
+        assert!(out.contains("exited 0"), "{out}");
+        assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "demo\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

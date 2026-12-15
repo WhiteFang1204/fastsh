@@ -47,3 +47,27 @@ jobs:
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+
+  macos-ci:
+    name: macOS arm64 Test, Clippy & Verification
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Run Clippy (zero warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build standalone release binary
+        run: cargo build --release --locked
+
+      - name: Verify release binary, doctor, live MCP & install
+        run: bash scripts/verify-macos.sh target/release/fastsh

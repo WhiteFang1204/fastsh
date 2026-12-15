@@ -3684,7 +3684,29 @@ pub(crate) fn run_slice_sync(
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+
+    /// Test fixtures: Windows keeps the original strings; unix uses `/bin/sh` equivalents.
+    const PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
+
+    /// Writes an executable shim `name` (Windows: `name.cmd` with `win_body`; unix: `name` with `#!/bin/sh` + `unix_body`, mode 0o755).
+    fn write_shim(dir: &Path, name: &str, win_body: &str, unix_body: &str) -> PathBuf {
+        if cfg!(windows) {
+            let p = dir.join(format!("{name}.cmd"));
+            fs::write(&p, win_body).unwrap();
+            p
+        } else {
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{unix_body}")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
 
     #[test]
     fn jq_precedence_unary_recursion_and_values() {
@@ -3724,6 +3746,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn test_ctx() -> ExecCtx {
         ExecCtx {
             stats: Arc::new(crate::shell::ExecStats::default()),
@@ -3734,6 +3757,7 @@ mod tests {
     }
 
     /// Runs the built-in jq directly (no host-`jq` fallback) with an empty stdin.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn run_jq_direct(args: &[&str], cwd: &Path) -> (i32, String, String) {
         let ctx = test_ctx();
         let (stdin_r, stdin_w) = deno_task_shell::pipe();
@@ -3971,6 +3995,7 @@ mod tests {
         assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
     }
 
+    #[cfg(windows)]
     #[test]
     fn jq_cli_interpolates_vars_reads_dev_null_and_labels_unsupported() {
         let dir = std::env::temp_dir().join(format!("fastsh_jq_interp_{}", std::process::id()));
@@ -4013,6 +4038,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn outline_and_slice_treat_dev_null_as_empty_and_markdown_uses_shared_fences() {
         let dir = std::env::temp_dir().join(format!("fastsh_outline_devnull_{}", std::process::id()));
@@ -4793,13 +4819,14 @@ mod tests {
         //    compilable filters stay built-in and depth-limit rejections stay fail-closed.
         let bin_dir = dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(
-            bin_dir.join("jq.cmd"),
+        write_shim(
+            &bin_dir,
+            "jq",
             "@echo off\r\nset /p LINE=\r\necho external_jq %* stdin=%LINE%\r\n",
-        )
-        .unwrap();
+            "read LINE\necho external_jq $* stdin=$LINE\n",
+        );
         let path_prefix = format!(
-            "{};{}",
+            "{}{PATH_SEP}{}",
             bin_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );

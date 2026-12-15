@@ -16,7 +16,7 @@ use ignore::WalkBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
-use crate::runner_win;
+use crate::runner;
 use crate::shell::{
     arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, raw_implies_dir_target,
     read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
@@ -1728,8 +1728,13 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                     OpenOptions::new().write(true).open(&clean)
                 }
             };
+            // A directory cannot be opened for write on unix; futimens needs only ownership.
             #[cfg(not(windows))]
-            let open_res = OpenOptions::new().write(true).open(&clean);
+            let open_res = if clean.is_dir() {
+                std::fs::File::open(&clean)
+            } else {
+                OpenOptions::new().write(true).open(&clean)
+            };
 
             match open_res {
                 Ok(file) => {
@@ -2318,7 +2323,7 @@ pub(crate) fn run_which_sync(
                     out.push_str(&format!("{name}: fastsh built-in\n"));
                 }
             }
-            for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
+            for p in runner::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
                 found = true;
                 if !silent {
                     out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
@@ -2334,7 +2339,7 @@ pub(crate) fn run_which_sync(
             if !silent {
                 out.push_str(&format!("{name}: fastsh built-in\n"));
             }
-        } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
+        } else if let Ok(p) = runner::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
             if !silent {
                 out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
             }
@@ -2562,7 +2567,20 @@ fn local_utc_offset_secs(secs: i64) -> Option<i32> {
     (off.abs() <= 18 * 3600).then_some(off as i32)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn local_utc_offset_secs(secs: i64) -> Option<i32> {
+    let t = secs as libc::time_t;
+    // SAFETY: zeroed `tm` is a valid out-parameter; `localtime_r` is the thread-safe variant.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    let off = tm.tm_gmtoff;
+    // Real zones span UTC-12..UTC+14; anything else is a broken conversion.
+    (off.abs() <= 18 * 3600).then_some(off as i32)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn local_utc_offset_secs(_secs: i64) -> Option<i32> {
     None
 }
@@ -6701,7 +6719,11 @@ mod tests {
         let r_time_missing = crate::shell::run_command("time", None, None).await.unwrap();
         assert_eq!(r_time_missing.exit_code, 2);
 
-        let r_time_ext = crate::shell::run_command("time cmd /c echo ext_ok", None, None)
+        let r_time_ext = crate::shell::run_command(
+            if cfg!(windows) { "time cmd /c echo ext_ok" } else { "time sh -c 'echo ext_ok'" },
+            None,
+            None,
+        )
             .await
             .unwrap();
         assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
@@ -6870,6 +6892,7 @@ mod tests {
         assert_eq!(r_split.stdout.trim(), "2 a b");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn text_builtins_treat_dev_null_as_empty_operand() {
         let dir = std::env::temp_dir().join(format!("fastsh_bt_devnull_{}", std::process::id()));
@@ -6943,5 +6966,24 @@ mod tests {
         assert_eq!(utc_offset_label(-28_800), "UTC-08:00");
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    /// Oracle: the system `date +%z` for the same process time zone.
+    #[test]
+    fn local_utc_offset_matches_system_date() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let out = std::process::Command::new("/bin/date").arg("+%z").output().unwrap();
+        let z = String::from_utf8(out.stdout).unwrap();
+        let z = z.trim();
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let h: i32 = z[1..3].parse().unwrap();
+        let m: i32 = z[3..5].parse().unwrap();
+        assert_eq!(super::local_utc_offset_secs(now), Some(sign * (h * 3600 + m * 60)));
     }
 }

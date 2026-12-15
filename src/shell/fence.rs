@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::runner_win::OwnedHandle;
+use crate::runner::OwnedHandle;
 
 use super::ExecStats;
 
@@ -14,10 +14,20 @@ pub(crate) enum PathAccess {
     Unlink,
 }
 
-/// Returns `true` when `raw` names the POSIX or Win32 null device (`/dev/null`, `NUL`, `\\.\NUL`).
+/// The platform null device every null-device spelling resolves to.
+#[cfg(windows)]
+pub(crate) const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+pub(crate) const NULL_DEVICE: &str = "/dev/null";
+
+/// Returns `true` when `raw` names the null device: on Windows any POSIX or Win32 spelling
+/// (`/dev/null`, `NUL`, `\\.\NUL`), on unix exactly `/dev/null` (`NUL` is an ordinary file name there).
 /// Checked centrally so built-in readers never touch `symlink_metadata("NUL")` (`os error 1`)
 /// and never join `"NUL"` onto `cwd` under `--root`.
 pub(crate) fn is_null_device(raw: &str) -> bool {
+    if !cfg!(windows) {
+        return raw == "/dev/null";
+    }
     raw.eq_ignore_ascii_case("/dev/null")
         || raw.eq_ignore_ascii_case("nul")
         || raw.eq_ignore_ascii_case(r"\\.\nul")
@@ -40,8 +50,9 @@ impl ExecCtx {
         access: PathAccess,
     ) -> Result<PathBuf, String> {
         // The null device is neither inside nor outside `--root`: never join it onto `cwd`.
-        if is_null_device(raw) {
-            return Ok(PathBuf::from("NUL"));
+        // On unix `/dev/null` is a real path, so unlinking it goes through normal containment.
+        if is_null_device(raw) && (cfg!(windows) || access != PathAccess::Unlink) {
+            return Ok(PathBuf::from(NULL_DEVICE));
         }
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
@@ -105,6 +116,9 @@ impl ExecCtx {
 /// Passes surrounding whitespace through verbatim: quoting decides the filename,
 /// while directory entry points (`resolve_cwd`, CLI `--cwd`, `SessionManager`) trim explicitly.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from(raw);
+    }
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
@@ -201,6 +215,10 @@ pub(super) fn normalize_lexical_components(path: &Path) -> PathBuf {
 
 #[inline]
 fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    // Unix names are case-sensitive; an exact compare can only fail closed on a case-insensitive volume.
+    if !cfg!(windows) {
+        return a == b;
+    }
     let ab = a.as_encoded_bytes();
     let bb = b.as_encoded_bytes();
     if ab.eq_ignore_ascii_case(bb) {
@@ -270,6 +288,9 @@ pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
 /// `.` or `' '` — non-verbatim Win32 APIs silently strip trailing dots and spaces,
 /// so `'real.'` or `'real '` aliases `'real'` and `'sub./x'` aliases `'sub/x'`.
 pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str> {
+    if !cfg!(windows) {
+        return None;
+    }
     let bytes = raw.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         &raw[2..]
@@ -293,6 +314,14 @@ pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str>
 /// and spaces, so `.`, `..`, `...`, `. `, ` .`, `.. `, `   `, and `sub/...` all
 /// alias the current directory or its parent.
 pub(crate) fn raw_trailing_dot_or_space_component(raw: &str) -> Option<&'static str> {
+    if !cfg!(windows) {
+        // Unix keeps trailing dots and spaces: only `.` and `..` themselves alias a directory.
+        return match raw.trim_end_matches('/').rsplit('/').next() {
+            Some(".") => Some("."),
+            Some("..") => Some(".."),
+            _ => None,
+        };
+    }
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let bytes = trimmed.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -318,6 +347,9 @@ pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
     }
+    if !cfg!(windows) {
+        return raw.ends_with('/') || raw_trailing_dot_or_space_component(raw).is_some();
+    }
     let no_trail_sp = raw.trim_end_matches(' ');
     no_trail_sp.ends_with('/')
         || no_trail_sp.ends_with('\\')
@@ -328,6 +360,9 @@ pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
 /// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
 /// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) on file-creation / write paths.
 pub(crate) fn validate_safe_write_path_components(path: &Path, allow_nul: bool) -> io::Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
@@ -568,17 +603,19 @@ pub(crate) fn check_path_within_root_access(
 }
 
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
+    meta.file_type().is_symlink() || has_reparse_attr(meta)
+}
+
+/// True when Windows marks the entry as a reparse point (junction, mount point); unix has none.
+#[cfg(windows)]
+pub(crate) fn has_reparse_attr(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_reparse_attr(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -607,7 +644,7 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     if is_null_device(raw) {
-        return PathBuf::from("NUL");
+        return PathBuf::from(NULL_DEVICE);
     }
     let p = normalize_windows_path(raw);
     if p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_))) {
@@ -617,7 +654,7 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -651,5 +688,50 @@ mod tests {
             );
             assert_eq!(ctx.resolve_path(&root, "NUL", access).unwrap(), PathBuf::from("NUL"));
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unix_paths_are_byte_exact_and_only_dev_null_is_the_null_device() {
+        assert_eq!(normalize_windows_path(r"C:\dir\f.txt"), PathBuf::from(r"C:\dir\f.txt"));
+        assert_eq!(normalize_windows_path("/a/b/../c"), PathBuf::from("/a/b/../c"));
+        assert!(is_null_device("/dev/null"));
+        for not_null in ["NUL", "nul", "/DEV/NULL", r"\\.\NUL"] {
+            assert!(!is_null_device(not_null), "{not_null}");
+        }
+        assert!(!os_str_eq_ci(OsStr::new("Repo/x"), OsStr::new("repo/x")));
+        assert!(os_str_eq_ci(OsStr::new("repo/x"), OsStr::new("repo/x")));
+        assert!(!paths_equal_ci(Path::new("/a/Repo/x"), Path::new("/a/repo/x")));
+    }
+
+    #[test]
+    fn dev_null_skips_root_join_except_for_unlink() {
+        let root = std::env::temp_dir().join(format!("fastsh_fence_unix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let clean_root = canonicalize_clean(&root).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(clean_root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        for access in [PathAccess::Read, PathAccess::Write] {
+            assert_eq!(
+                ctx.resolve_path(&clean_root, "/dev/null", access).unwrap(),
+                PathBuf::from("/dev/null")
+            );
+        }
+        assert!(ctx.resolve_path(&clean_root, "/dev/null", PathAccess::Unlink).is_err());
+        assert_eq!(
+            ctx.resolve_path(&clean_root, "NUL", PathAccess::Read).unwrap(),
+            clean_root.join("NUL")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
